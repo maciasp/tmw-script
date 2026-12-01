@@ -551,13 +551,6 @@ function parseTmwChatPacket(pkt) {
     const nullIdx = rawPayload.indexOf(0x00);
     const strBuf = nullIdx >= 0 ? rawPayload.subarray(0, nullIdx) : rawPayload;
 
-    /*
-    const cleanText = strBuf
-        .toString('latin1')
-        .replace(/##[0-9A-Za-z]/g, '')
-        .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '')
-        .trim();
-    */
     const cleanText = decodeChatBuffer(strBuf)
 
     let sender = null;
