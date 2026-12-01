@@ -10,7 +10,7 @@ const util = require('util');
 // ============================================================================
 const ACCOUNT_HOST = 'server.themanaworld.org';
 const ACCOUNT_PORT = 6901;
-const USERNAME = 'ur_username';
+const USERNAME = 'ur_login';
 const PASSWORD = 'ur_password';
 const TARGET_CHAR_SLOT = 1;  // Personaje elegido. Ojo, asegurarse que tienes ese personaje 
 
@@ -459,6 +459,11 @@ function connectToMapServer(host, port, sessionData) {
                     output_log(2, `[3/3 Map] Enviado CMSG_MAP_LOADED (0x${PROTOCOL_CONFIG.CMSG_MAP_LOADED_ID.toString(16).padStart(4, '0')}): ${loadedBuf.toString('hex')}`);
                 }
 
+                // Inside your Map Server data/packet loop, after extracting `pkt` of length `fixedLen`:
+                if (msgId === 0x0087) {
+                    handlePlayerMove(pkt);
+                }
+
                 if (msgId === 0x007f) {
                     const now = Date.now();
                     const elapsedSec = lastPingAt ? ((now - lastPingAt) / 1000).toFixed(2) : null;
@@ -519,6 +524,8 @@ function connectToMapServer(host, port, sessionData) {
             if (msgId === PROTOCOL_CONFIG.SMSG_CHAT_ID) {
                 const chat = parseTmwChatPacket(pkt);
                 handleParsedChat(chat);
+            } else if (msgId === 0x0097) {
+                handleWhisper(pkt);
             } else {
                 output_log(3, `[3/3 Map Dyn] ID: 0x${msgId.toString(16).padStart(4, '0')} | Len: ${dynLen} | Hex: ${pkt.toString('hex')}`);
             }
@@ -583,6 +590,43 @@ function handleParsedChat(chat) {
     } else {
         output_log(0, `[CHAT/SYS ${formatTimeNow} id=${chat.senderId}] ${chat.raw}`);
     }
+}
+
+function handleWhisper(pkt) {
+    if (!pkt || pkt.length < 29) return;
+    notifyChatSound();
+    const sender = stripColorCodes(
+        pkt.subarray(4, 28).toString('latin1').replace(/\0+$/, '')
+    );
+    const message = stripColorCodes(
+        pkt.subarray(28).toString('latin1').replace(/\0+$/, '')
+    );
+    output_log(0, `[WHISPER] ${sender}: ${message}`);
+    output_log(2, `[0x0097] len=${pkt.length} raw=${pkt.toString('hex')}`);
+}
+
+function sendWhisper(socket, targetName, message) {
+    if (!socket || socket.destroyed || !socket.writable) return false;
+    if (!targetName || !message) return false;
+
+    // 24 bytes para el nombre (máximo 23 caracteres + '\0' de cierre)
+    const nameBuf = Buffer.alloc(24, 0);
+    nameBuf.write(targetName.slice(0, 23), 0, 'latin1');
+
+    // Mensaje terminado en '\0'
+    const msgBuf = Buffer.from(message + '\0', 'latin1');
+
+    const totalLen = 28 + msgBuf.length;
+    const pkt = Buffer.alloc(totalLen);
+
+    pkt.writeUInt16LE(0x0096, 0);
+    pkt.writeUInt16LE(totalLen, 2);
+    nameBuf.copy(pkt, 4);
+    msgBuf.copy(pkt, 28);
+
+    socket.write(pkt);
+    output_log(2, `[WHISPER SENT] To: ${targetName} | Msg: ${message} [${pkt.toString('hex')}]`);
+    return true;
 }
 
 function parseProcessLoginData(packetBuf) {
@@ -765,6 +809,35 @@ function startChatInput() {
             return;
         }
 
+        if (text.startsWith('/w ')) {
+            const rest = text.slice(3).trim();
+            let target = '';
+            let message = '';
+
+            if (rest.startsWith('"')) {
+                const endQuote = rest.indexOf('"', 1);
+                if (endQuote > 1) {
+                    target = rest.slice(1, endQuote).trim();
+                    message = rest.slice(endQuote + 1).trim();
+                }
+            } else {
+                const spaceIdx = rest.indexOf(' ');
+                if (spaceIdx > 0) {
+                    target = rest.slice(0, spaceIdx).trim();
+                    message = rest.slice(spaceIdx + 1).trim();
+                }
+            }
+
+            if (target && message) {
+                sendWhisper(mapClient, target, message);
+            } else {
+                output_log(0, '[WHISPER] Uso: /w <nombre> <mensaje> o /w "<nombre con espacios>" <mensaje>');
+            }
+
+            return;
+        }
+
+
         sendMapChat(text);
     });
 }
@@ -807,7 +880,16 @@ function printWhere() {
     output_log(0, `[WHERE] Mapa: ${mapLabel} | Posición: ${posLabel}`);
 }
 
-// Movement commands ------------------------------------------------------
+// Movement commands and fns ------------------------------------------------------
+
+function handlePlayerMove(pkt) {
+    if (!pkt || pkt.length < 12) return;
+    const { from, to } = unpackMoveCoords6(pkt, 6);
+    currentLocation.x = to.x;
+    currentLocation.y = to.y;
+    currentLocation.updatedAt = Date.now();
+    output_log(2, `[0x0087] Moviendo de (${from.x}, ${from.y}) a (${to.x}, ${to.y})`);
+}
 
 function sendSit(socket, targetId = 0) {
     const buf = Buffer.alloc(7);
@@ -842,6 +924,15 @@ function sendMoveTo(socket, x, y, dir = 0) {
 //-------------------------------------------------------------------------
 // HELPERS
 
+function stripColorCodes(text) {
+    if (typeof text !== 'string') return '';
+    return text
+        .replace(/##[0-9A-Za-z]/g, '')     // Elimina códigos tipo ##1, ##B, etc.
+        .replace(/\^[0-9A-Fa-f]{6}/g, '')  // Elimina colores hex tipo ^FF0000
+        .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '') // Limpia caracteres de control
+        .trim();
+}
+
 function formatTimeStamp(date = new Date()) {
     const d = date instanceof Date ? date : new Date(date);
     const hh = String(d.getHours()).padStart(2, '0');
@@ -864,13 +955,36 @@ function appendSessionLog(tag, parts) {
 
 function extractBeingCoords(pkt, msgId) {
     if (!pkt) return null;
+
+    if (msgId === 0x01da && pkt.length >= 55) {
+        return unpackMoveCoords6(pkt, 50).to;
+    }
+
     if (
-        (msgId === 0x0078 || msgId === 0x007b || msgId === 0x007c || msgId === 0x01d8 || msgId === 0x01d9 || msgId === 0x01da) &&
+        (msgId === 0x0078 || msgId === 0x007b || msgId === 0x007c || msgId === 0x01d8 || msgId === 0x01d9) &&
         pkt.length >= 49
     ) {
         return unpackCoords3(pkt[46], pkt[47], pkt[48]);
     }
     return null;
+}
+
+function unpackMoveCoords6(pkt, offset = 6) {
+    const b0 = pkt[offset];
+    const b1 = pkt[offset + 1];
+    const b2 = pkt[offset + 2];
+    const b3 = pkt[offset + 3];
+    const b4 = pkt[offset + 4];
+
+    const fromX = (b0 << 2) | (b1 >> 6);
+    const fromY = ((b1 & 0x3f) << 4) | (b2 >> 4);
+    const toX = ((b2 & 0x0f) << 6) | (b3 >> 2);
+    const toY = ((b3 & 0x03) << 8) | b4;
+
+    return {
+        from: { x: fromX, y: fromY },
+        to: { x: toX, y: toY },
+    };
 }
 
 // NOt sure if this is it, x & y in 10 bits each?
