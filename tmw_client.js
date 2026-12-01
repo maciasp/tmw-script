@@ -2,19 +2,20 @@ const net = require('net');
 const { execFile } = require('node:child_process');
 const path = require('node:path');
 const readline = require('node:readline');
-
+const fs = require('fs');
+const util = require('util');
 
 // ============================================================================
 // 1. CONFIGURACIÓN GENERAL Y DE PROTOCOLO (TmwAthena)
 // ============================================================================
 const ACCOUNT_HOST = 'server.themanaworld.org';
 const ACCOUNT_PORT = 6901;
-const USERNAME = 'ur_user_here';
-const PASSWORD = 'ur_password_here';
+const USERNAME = 'ur_username';
+const PASSWORD = 'ur_password';
 const TARGET_CHAR_SLOT = 1;  // Personaje elegido. Ojo, asegurarse que tienes ese personaje 
 
 const CHAR_BLOCK_SIZE = 106; // Tamaño de bloque por personaje en TmwAthena::CharServerRecv::readPlayerData
-const KEEP_ALIVE_INTERVAL_MS = 12000;
+const KEEP_ALIVE_INTERVAL_MS = 5000; // 12s en origen
 
 const LOG_LEVEL = {
     CHAT_ONLY: 0, // solo chat parseado, mensajes del sistema/servidor y errores críticos.
@@ -22,6 +23,10 @@ const LOG_LEVEL = {
     DEBUG: 2, // Keep-alive (sendMapPing y 0x007f) y desalineaciones:
     TRACE: 3, // RAW. Imprime todo
 };
+
+// Cambiar la flag a "a" para añadir al final en lugar de reescribir
+const sessionLogStream = fs.createWriteStream('tmw_session.log', { flags: 'w' });
+
 
 const VERBOSE = LOG_LEVEL.NORMAL;
 const MUTE = false;
@@ -40,6 +45,7 @@ const PROTOCOL_CONFIG = {
     CMSG_MAP_SERVER_CONNECT_ID: 0x0072,  // packetsout.inc
     CMSG_MAP_LOADED_ID: 0x007d,          // packetsout.inc
     CMSG_MAP_PING_ID: 0x007e,            // packetsout.inc
+    CMSG_NAME_REQUEST_ID: 0x0094,        // packetsout.inc (solicitar nombre de entidad)
     SMSG_CHAT_ID: 0x008d,                // Paquete dinámico de chat (ej. 36B / 52B con "##5")
     SKIP_INITIAL_MAP_BYTES: 4,         // 4 bytes iniciales tras conectar al Map Server
     DEFAULT_GENDER: 0,
@@ -145,12 +151,23 @@ const FIXED_PACKET_LENGTHS = {
     0x0214: 8,   // SMSG_QUEST_SET_VAR
     0x0226: 10,  // SMSG_MAP_MASK
     0x0231: 34,  // SMSG_MAP_SET_TILES_TYPE
+    0x0232: 10,  // DON'T KNOW WHAT THIS IS, it's not in packetsin.inc. Includes account id, char id, entity id?
     0x7531: 10,  // SMSG_SERVER_VERSION_RESPONSE
 };
 
+const nearbyBeings = new Map(); // beingId -> { id, name, packetType, lastSeen }
+
 let accountClient = null;
+let accountId_global = null;
 let charClient = null;
 let mapClient = null;
+
+let currentLocation = {
+    mapName: null,
+    x: null,
+    y: null,
+    updatedAt: null,
+};
 
 // ============================================================================
 // PASO 1: LOGIN SERVER (0x0064 -> 0x0063 / 0x0069)
@@ -159,10 +176,10 @@ function startLoginFlow() {
     accountClient = new net.Socket();
     let accountBuffer = Buffer.alloc(0);
 
-    output_log(1,`[1/3 Login] Conectando a ${ACCOUNT_HOST}:${ACCOUNT_PORT}...`);
+    output_log(1, `[1/3 Login] Conectando a ${ACCOUNT_HOST}:${ACCOUNT_PORT}...`);
 
     accountClient.connect(ACCOUNT_PORT, ACCOUNT_HOST, () => {
-        output_log(1,'[1/3 Login] Conectado. Enviando 0x0064...');
+        output_log(1, '[1/3 Login] Conectado. Enviando 0x0064...');
         accountClient.write(buildLoginPacket(USERNAME, PASSWORD));
     });
 
@@ -180,14 +197,14 @@ function startLoginFlow() {
             const currentPacket = accountBuffer.subarray(0, packetLength);
 
             if (packetId === 0x0063) {
-                output_log(1,'[1/3 Login] Paquete update_host (0x0063) descartado.');
+                output_log(1, '[1/3 Login] Paquete update_host (0x0063) descartado.');
                 accountBuffer = accountBuffer.subarray(packetLength);
                 continue;
             }
 
             if (packetId === 0x0069) {
                 const loginData = parseProcessLoginData(currentPacket);
-                output_log(1,'[1/3 Login] 0x0069 parseado:', {
+                output_log(1, '[1/3 Login] 0x0069 parseado:', {
                     accountId: loginData.accountId,
                     sessionId1: loginData.sessionId1,
                     sessionId2: loginData.sessionId2,
@@ -195,6 +212,7 @@ function startLoginFlow() {
                     serverName: loginData.serverName,
                 });
 
+                accountId_global = loginData.accountId;
                 accountBuffer = accountBuffer.subarray(packetLength);
                 accountClient.end();
 
@@ -202,13 +220,13 @@ function startLoginFlow() {
                 return;
             }
 
-            output_log(1,`[1/3 Login] Paquete no manejado 0x${packetId.toString(16).padStart(4, '0')}: ${currentPacket.toString('hex')}`);
+            output_log(1, `[1/3 Login] Paquete no manejado 0x${packetId.toString(16).padStart(4, '0')}: ${currentPacket.toString('hex')}`);
             accountBuffer = accountBuffer.subarray(packetLength);
         }
     });
 
-    accountClient.on('close', (hadError) => output_log(1,`[1/3 Login] Socket cerrado (hadError=${hadError}).`));
-    accountClient.on('error', (err) => output_log(0,'[1/3 Login Error]:', err.message));
+    accountClient.on('close', (hadError) => output_log(1, `[1/3 Login] Socket cerrado (hadError=${hadError}).`));
+    accountClient.on('error', (err) => output_log(0, '[1/3 Login Error]:', err.message));
 }
 
 // ============================================================================
@@ -221,10 +239,10 @@ function connectToCharServer(host, port, loginData) {
     let charSelected = false;
 
     charClient.setTimeout(30000);
-    output_log(1,`\n[2/3 Char] Conectando a ${host}:${port}...`);
+    output_log(1, `\n[2/3 Char] Conectando a ${host}:${port}...`);
 
     charClient.connect(port, host, () => {
-        output_log(1,`[2/3 Char] Conectado a ${host}:${port}.`);
+        output_log(1, `[2/3 Char] Conectado a ${host}:${port}.`);
 
         const connectPkt = buildCharServerConnect({
             packetId: PROTOCOL_CONFIG.CMSG_CHAR_SERVER_CONNECT_ID,
@@ -235,16 +253,16 @@ function connectToCharServer(host, port, loginData) {
             gender: loginData.gender,
         });
         charClient.write(connectPkt);
-        output_log(1,`[2/3 Char] Enviado CMSG_CHAR_SERVER_CONNECT (0x0065, ${connectPkt.length}B): ${connectPkt.toString('hex')}`);
+        output_log(1, `[2/3 Char] Enviado CMSG_CHAR_SERVER_CONNECT (0x0065, ${connectPkt.length}B): ${connectPkt.toString('hex')}`);
     });
 
     charClient.on('data', (chunk) => {
-        output_log(4,`\n[2/3 Char RAW] ${chunk.length}B: ${chunk.toString('hex')}`);
+        output_log(4, `\n[2/3 Char RAW] ${chunk.length}B: ${chunk.toString('hex')}`);
         charBuffer = Buffer.concat([charBuffer, chunk]);
 
         if (remainingSkipBytes > 0 && charBuffer.length > 0) {
             const toSkip = Math.min(remainingSkipBytes, charBuffer.length);
-            output_log(4,`[2/3 Char] Saltando ${toSkip} byte(s) iniciales: ${charBuffer.subarray(0, toSkip).toString('hex')}`);
+            output_log(4, `[2/3 Char] Saltando ${toSkip} byte(s) iniciales: ${charBuffer.subarray(0, toSkip).toString('hex')}`);
             charBuffer = charBuffer.subarray(toSkip);
             remainingSkipBytes -= toSkip;
         }
@@ -257,11 +275,13 @@ function connectToCharServer(host, port, loginData) {
             if (fixedLen !== undefined) {
                 if (charBuffer.length < fixedLen) break;
                 const pkt = charBuffer.subarray(0, fixedLen);
-                output_log(4,`[2/3 Char Fixed] ID: 0x${msgId.toString(16).padStart(4, '0')} | Len: ${fixedLen} | Hex: ${pkt.toString('hex')}`);
+                output_log(4, `[2/3 Char Fixed] ID: 0x${msgId.toString(16).padStart(4, '0')} | Len: ${fixedLen} | Hex: ${pkt.toString('hex')}`);
 
                 if (msgId === PROTOCOL_CONFIG.SMSG_CHAR_MAP_INFO_ID) {
                     const mapInfo = parseTmwCharMapInfo(pkt);
-                    output_log(1,'[2/3 Char] processCharMapInfo (0x0071) parseado:', mapInfo);
+                    currentLocation.mapName = mapInfo.mapName || null;
+                    currentLocation.updatedAt = Date.now();
+                    output_log(1, '[2/3 Char] processCharMapInfo (0x0071) parseado:', mapInfo);
 
                     const nextSession = {
                         ...loginData,
@@ -283,7 +303,7 @@ function connectToCharServer(host, port, loginData) {
 
             const dynLen = charBuffer.readUInt16LE(2);
             if (dynLen < 4 || dynLen > 65535) {
-                output_log(2,`[2/3 Char] Cabecera dinámica no válida (ID: 0x${msgId.toString(16).padStart(4, '0')}, Len: ${dynLen}): ${charBuffer.toString('hex')}`);
+                output_log(2, `[2/3 Char] Cabecera dinámica no válida (ID: 0x${msgId.toString(16).padStart(4, '0')}, Len: ${dynLen}): ${charBuffer.toString('hex')}`);
                 charBuffer = charBuffer.subarray(2);
                 continue;
             }
@@ -291,12 +311,12 @@ function connectToCharServer(host, port, loginData) {
             if (charBuffer.length < dynLen) break;
 
             const pkt = charBuffer.subarray(0, dynLen);
-            output_log(3,`[2/3 Char Dyn] ID: 0x${msgId.toString(16).padStart(4, '0')} | Len: ${dynLen} | Hex: ${pkt.toString('hex')}`);
+            output_log(3, `[2/3 Char Dyn] ID: 0x${msgId.toString(16).padStart(4, '0')} | Len: ${dynLen} | Hex: ${pkt.toString('hex')}`);
 
             // TmwAthena::CharServerRecv::processCharLogin (0x006b)
             if (msgId === PROTOCOL_CONFIG.SMSG_CHAR_LOGIN_ID && !charSelected) {
                 const characters = parseTmwCharLogin(pkt);
-                output_log(1,`[2/3 Char] Personajes recibidos (${characters.length}):`, characters.map((c) => ({
+                output_log(1, `[2/3 Char] Personajes recibidos (${characters.length}):`, characters.map((c) => ({
                     name: c.name,
                     slot: c.slot,
                     charId: c.charId,
@@ -307,16 +327,16 @@ function connectToCharServer(host, port, loginData) {
 
                 const selectPkt = buildCharSelectPacket(PROTOCOL_CONFIG.CMSG_CHAR_SELECT_ID, chosen.slot);
                 charClient.write(selectPkt);
-                output_log(1,`[2/3 Char] Enviado CMSG_CHAR_SELECT (0x0066, slot ${chosen.slot}): ${selectPkt.toString('hex')}`);
+                output_log(1, `[2/3 Char] Enviado CMSG_CHAR_SELECT (0x0066, slot ${chosen.slot}): ${selectPkt.toString('hex')}`);
             }
 
             charBuffer = charBuffer.subarray(dynLen);
         }
     });
 
-    charClient.on('timeout', () => output_log(1,'[2/3 Char] Sin actividad en 30000ms.'));
-    charClient.on('close', (hadError) => output_log(1,`[2/3 Char] Socket cerrado (hadError=${hadError}).`));
-    charClient.on('error', (err) => output_log(1,'[2/3 Char Error]:', err.message));
+    charClient.on('timeout', () => output_log(1, '[2/3 Char] Sin actividad en 30000ms.'));
+    charClient.on('close', (hadError) => output_log(1, `[2/3 Char] Socket cerrado (hadError=${hadError}).`));
+    charClient.on('error', (err) => output_log(1, '[2/3 Char Error]:', err.message));
 }
 
 // ============================================================================
@@ -331,13 +351,39 @@ function connectToMapServer(host, port, sessionData) {
     let lastServerTick = 0;
     let keepAliveTimer = null;
 
+
+    function trackBeing(beingId, packetType, coords = null) {
+        if (!beingId || beingId === sessionData.charId) return;
+        const isNew = !nearbyBeings.has(beingId);
+        const current = nearbyBeings.get(beingId) || {
+            id: beingId,
+            name: null,
+            packetType,
+            x: null,
+            y: null,
+            lastSeen: Date.now(),
+        };
+        current.packetType = packetType;
+        current.lastSeen = Date.now();
+        if (coords && Number.isInteger(coords.x) && Number.isInteger(coords.y)) {
+            current.x = coords.x;
+            current.y = coords.y;
+        }
+        nearbyBeings.set(beingId, current);
+
+        if (isNew) {
+            output_log(2, `[3/3 Map] Nueva entidad visible id=${beingId} (pkt 0x${packetType.toString(16).padStart(4, '0')})`);
+            requestBeingName(beingId);
+        }
+    }
+
     function sendMapPing(tickValue, reason = 'ping') {
         if (!mapClient || mapClient.destroyed || PROTOCOL_CONFIG.CMSG_MAP_PING_ID === null) return;
         const pingBuf = Buffer.alloc(6);
         pingBuf.writeUInt16LE(PROTOCOL_CONFIG.CMSG_MAP_PING_ID, 0);
         pingBuf.writeUInt32LE(tickValue >>> 0, 2);
         mapClient.write(pingBuf);
-        output_log(2,`[Keep-Alive] Enviado CMSG_MAP_PING (0x007e) [${reason}] | Tick: ${tickValue >>> 0}`);
+        output_log(2, `[Keep-Alive] Enviado CMSG_MAP_PING (0x007e) [${reason}] | Tick: ${tickValue >>> 0}`);
     }
 
     function startKeepAlive() {
@@ -358,10 +404,10 @@ function connectToMapServer(host, port, sessionData) {
     }
 
     mapClient.setTimeout(30000);
-    output_log(1,`\n[3/3 Map] Conectando a ${host}:${port} (charId=${sessionData.charId})...`);
+    output_log(1, `\n[3/3 Map] Conectando a ${host}:${port} (charId=${sessionData.charId})...`);
 
     mapClient.connect(port, host, () => {
-        output_log(1,`[3/3 Map] Conectado a ${host}:${port}.`);
+        output_log(1, `[3/3 Map] Conectado a ${host}:${port}.`);
 
         const mapConnectPkt = buildMapServerConnect({
             packetId: PROTOCOL_CONFIG.CMSG_MAP_SERVER_CONNECT_ID,
@@ -372,18 +418,18 @@ function connectToMapServer(host, port, sessionData) {
             gender: sessionData.gender,
         });
         mapClient.write(mapConnectPkt);
-        output_log(2,`[3/3 Map] Enviado CMSG_MAP_SERVER_CONNECT (0x0072, ${mapConnectPkt.length}B): ${mapConnectPkt.toString('hex')}`);
+        output_log(2, `[3/3 Map] Enviado CMSG_MAP_SERVER_CONNECT (0x0072, ${mapConnectPkt.length}B): ${mapConnectPkt.toString('hex')}`);
 
         startKeepAlive();
     });
 
     mapClient.on('data', (chunk) => {
-        output_log(3,`\n[3/3 Map RAW] ${chunk.length}B: ${chunk.toString('hex')}`);
+        output_log(3, `\n[3/3 Map RAW] ${chunk.length}B: ${chunk.toString('hex')}`);
         mapBuffer = Buffer.concat([mapBuffer, chunk]);
 
         if (remainingSkipBytes > 0 && mapBuffer.length > 0) {
             const toSkip = Math.min(remainingSkipBytes, mapBuffer.length);
-            output_log(2,`[3/3 Map] Saltando ${toSkip} byte(s) iniciales: ${mapBuffer.subarray(0, toSkip).toString('hex')}`);
+            output_log(2, `[3/3 Map] Saltando ${toSkip} byte(s) iniciales: ${mapBuffer.subarray(0, toSkip).toString('hex')}`);
             mapBuffer = mapBuffer.subarray(toSkip);
             remainingSkipBytes -= toSkip;
         }
@@ -396,14 +442,21 @@ function connectToMapServer(host, port, sessionData) {
             if (fixedLen !== undefined) {
                 if (mapBuffer.length < fixedLen) break;
                 const pkt = mapBuffer.subarray(0, fixedLen);
-                output_log(2,`[3/3 Map Fixed] ID: 0x${msgId.toString(16).padStart(4, '0')} | Len: ${fixedLen} | Hex: ${pkt.toString('hex')}`);
+                output_log(2, `[3/3 Map Fixed] ID: 0x${msgId.toString(16).padStart(4, '0')} | Len: ${fixedLen} | Hex: ${pkt.toString('hex')}`);
 
                 if (msgId === 0x0073 && !mapLoadedSent && PROTOCOL_CONFIG.CMSG_MAP_LOADED_ID !== null && mapClient && !mapClient.destroyed) {
+                    if (pkt.length >= 9) {
+                        const { x, y } = unpackCoords3(pkt[6], pkt[7], pkt[8]);
+                        currentLocation.x = x;
+                        currentLocation.y = y;
+                        currentLocation.updatedAt = Date.now();
+                        output_log(2, `Extracting position in map ${currentLocation.x},${currentLocation.y}`);
+                    }
                     mapLoadedSent = true;
                     const loadedBuf = Buffer.alloc(2);
                     loadedBuf.writeUInt16LE(PROTOCOL_CONFIG.CMSG_MAP_LOADED_ID, 0);
                     mapClient.write(loadedBuf);
-                    output_log(2,`[3/3 Map] Enviado CMSG_MAP_LOADED (0x${PROTOCOL_CONFIG.CMSG_MAP_LOADED_ID.toString(16).padStart(4, '0')}): ${loadedBuf.toString('hex')}`);
+                    output_log(2, `[3/3 Map] Enviado CMSG_MAP_LOADED (0x${PROTOCOL_CONFIG.CMSG_MAP_LOADED_ID.toString(16).padStart(4, '0')}): ${loadedBuf.toString('hex')}`);
                 }
 
                 if (msgId === 0x007f) {
@@ -417,27 +470,49 @@ function connectToMapServer(host, port, sessionData) {
                         `[GameRecv::processServerTick] SMSG_SERVER_PING (0x007f) | Tick: ${serverTick}` +
                         (elapsedSec ? ` | Intervalo: ${elapsedSec}s` : ' | Primer ping')
                     );
-
                     sendMapPing(serverTick, 'ack-0x007f');
+                }
+
+                if (msgId === 0x0078 || msgId === 0x007b || msgId === 0x007c || msgId === 0x01d8 || msgId === 0x01d9 || msgId === 0x01da) {
+                    const beingId = pkt.readUInt32LE(2);
+                    const coords = extractBeingCoords(pkt, msgId);
+                    trackBeing(beingId, msgId, coords);
+                } else if (msgId === 0x0080) {
+                    const beingId = pkt.readUInt32LE(2);
+                    if (nearbyBeings.delete(beingId)) {
+                        output_log(2, `[3/3 Map] Entidad fuera de rango id=${beingId}`);
+                    }
+                } else if (msgId === 0x0095) {
+                    const beingId = pkt.readUInt32LE(2);
+                    const rawName = pkt.subarray(6, 30);
+                    const nullIdx = rawName.indexOf(0x00);
+                    const nameBuf = nullIdx >= 0 ? rawName.subarray(0, nullIdx) : rawName;
+                    const name = decodeChatBuffer(nameBuf).trim();
+
+                    const entry = nearbyBeings.get(beingId);
+                    if (entry && name) {
+                        entry.name = name;
+                        output_log(2, `[3/3 Map] Nombre resuelto: ${name} (id=${beingId})`);
+                    }
                 }
 
                 mapBuffer = mapBuffer.subarray(fixedLen);
                 continue;
             }
-           
+
             // 2. Paquetes con cabecera dinámica [ID: 2 bytes][Len: 2 bytes]
             if (mapBuffer.length < 4) break;
 
             const dynLen = mapBuffer.readUInt16LE(2);
-            
-            
+
+
             if (dynLen < 4 || dynLen > 65556) {
-                output_log(2,`[3/3 Map] Cabecera dinámica no válida (ID: 0x${msgId.toString(16).padStart(4, '0')}, Len: ${dynLen}): ${mapBuffer.toString('hex')}`);
+                output_log(2, `[3/3 Map] Cabecera dinámica no válida (ID: 0x${msgId.toString(16).padStart(4, '0')}, Len: ${dynLen}): ${mapBuffer.toString('hex')}`);
                 mapBuffer = mapBuffer.subarray(2);
                 continue;
             }
-            
-            if (mapBuffer.length < dynLen)   break;
+
+            if (mapBuffer.length < dynLen) break;
 
             const pkt = mapBuffer.subarray(0, dynLen);
 
@@ -445,7 +520,7 @@ function connectToMapServer(host, port, sessionData) {
                 const chat = parseTmwChatPacket(pkt);
                 handleParsedChat(chat);
             } else {
-                output_log(3,`[3/3 Map Dyn] ID: 0x${msgId.toString(16).padStart(4, '0')} | Len: ${dynLen} | Hex: ${pkt.toString('hex')}`);
+                output_log(3, `[3/3 Map Dyn] ID: 0x${msgId.toString(16).padStart(4, '0')} | Len: ${dynLen} | Hex: ${pkt.toString('hex')}`);
             }
 
             mapBuffer = mapBuffer.subarray(dynLen);
@@ -453,16 +528,16 @@ function connectToMapServer(host, port, sessionData) {
     });
 
     mapClient.on('timeout', () => {
-        output_log(2,'[3/3 Map] Sin actividad en 30000ms; enviando ping...');
+        output_log(2, '[3/3 Map] Sin actividad en 30000ms; enviando ping...');
         sendMapPing(lastServerTick || (Date.now() >>> 0), 'timeout');
     });
     mapClient.on('close', (hadError) => {
         stopKeepAlive();
-        output_log(1,`[3/3 Map] Socket cerrado (hadError=${hadError}).`);
+        output_log(1, `[3/3 Map] Socket cerrado (hadError=${hadError}).`);
     });
     mapClient.on('error', (err) => {
         stopKeepAlive();
-        output_log(1,'[3/3 Map Error]:', err.message);
+        output_log(1, '[3/3 Map Error]:', err.message);
     });
 }
 
@@ -483,7 +558,7 @@ function parseTmwChatPacket(pkt) {
         .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '')
         .trim();
     */
-   const cleanText = decodeChatBuffer (strBuf)
+    const cleanText = decodeChatBuffer(strBuf)
 
     let sender = null;
     let message = cleanText;
@@ -507,12 +582,13 @@ function parseTmwChatPacket(pkt) {
 function handleParsedChat(chat) {
     if (!chat.raw) return;
     notifyChatSound();
+    // Ignore chat.senderId. (id=${chat.senderId})
     if (chat.sender && chat.sender !== 'Server') {
-        output_log(0,`[CHAT] <${chat.sender}> (id=${chat.senderId}): ${chat.message}`);
+        output_log(0, `[CHAT] ${formatTimeNow()} <${chat.sender}> : ${chat.message}`);
     } else if (chat.sender === 'Server') {
-        output_log(0,`[SERVER MSG] ${chat.message}`);
+        output_log(0, `[SERVER MSG] ${formatTimeNow()} ${chat.message}`);
     } else {
-        output_log(0,`[CHAT/SYS id=${chat.senderId}] ${chat.raw}`);
+        output_log(0, `[CHAT/SYS ${formatTimeNow} id=${chat.senderId}] ${chat.raw}`);
     }
 }
 
@@ -629,6 +705,8 @@ function sendMapChat(message) {
     msgBuf.copy(pkt, 4);
     pkt[totalLen - 1] = 0x00;
 
+
+    appendSessionLog('CHAT_OUT', [`len=${totalLen} text="${message}"`]);
     mapClient.write(pkt);
 }
 
@@ -641,8 +719,15 @@ function startChatInput() {
     });
 
     chatRl.on('line', (line) => {
+        appendSessionLog('INPUT', [line]);
         const text = line.trim();
         if (!text) return;
+
+        // Check before sending any command or chat
+        if (!mapClient || mapClient.destroyed) {
+            output_log(0, '[CMD] Sin conexión activa con el Map Server.');
+            return;
+        }
 
         if (text === '/quit' || text === '/exit') {
             chatRl.close();
@@ -652,17 +737,190 @@ function startChatInput() {
             process.exit(0);
         }
 
+        if (text === '/who' || text === '/nearby') {
+            printNearbyBeings();
+            return;
+        }
+
+        if (text === '/where') {
+            printWhere();
+            return;
+        }
+
+        if (text === '/sit') {
+            sendSit(mapClient, accountId_global);
+            return;
+        }
+
+        if (text === '/stand') {
+            sendStand(mapClient, accountId_global);
+            return;
+        }
+
+        if (text === '/moveto' || text.startsWith('/moveto ')) {
+            const parts = text.slice('/moveto'.length).trim().split(/\s+/);
+            const x = Number.parseInt(parts[0], 10);
+            const y = Number.parseInt(parts[1], 10);
+
+            if (parts.length < 2 || !Number.isInteger(x) || !Number.isInteger(y)) {
+                output_log(0, '[MOVETO] Usage: /moveto <x> <y>');
+                return;
+            }
+
+            sendMoveTo(mapClient, x, y);
+            output_log(0, `[MOVETO] Moving to (${x}, ${y})`);
+            return;
+        }
+
         sendMapChat(text);
     });
 }
 
+process.on('exit', () => {
+    if (sessionLogStream && !sessionLogStream.closed) {
+        sessionLogStream.end();
+    }
+});
 
+
+
+// "VISION" (OTHER PEOPLE MON)----------------------------------------------
+
+function requestBeingName(beingId) {
+    if (!mapClient || mapClient.destroyed || !mapClient.writable) return;
+    const buf = Buffer.alloc(6);
+    buf.writeUInt16LE(PROTOCOL_CONFIG.CMSG_NAME_REQUEST_ID, 0);
+    buf.writeUInt32LE(beingId >>> 0, 2);
+    mapClient.write(buf);
+}
+
+function printNearbyBeings() {
+    if (nearbyBeings.size === 0) {
+        output_log(0, '[NEARBY] No hay entidades registradas alrededor ahora mismo.');
+        return;
+    }
+
+    output_log(0, `[NEARBY] Entidades alrededor (${nearbyBeings.size}):`);
+    for (const b of nearbyBeings.values()) {
+        const label = b.name ? b.name : '(nombre pendiente)';
+        const posLabel = formatCoords(b.x, b.y);
+        output_log(0, `  - ${label} [id=${b.id}] @ ${posLabel}`);
+    }
+}
+
+function printWhere() {
+    const mapLabel = currentLocation.mapName || '(desconocido)';
+    const posLabel = formatCoords(currentLocation.x, currentLocation.y);
+    output_log(0, `[WHERE] Mapa: ${mapLabel} | Posición: ${posLabel}`);
+}
+
+// Movement commands ------------------------------------------------------
+
+function sendSit(socket, targetId = 0) {
+    const buf = Buffer.alloc(7);
+    buf.writeUInt16LE(0x0089, 0);
+    buf.writeUInt32LE(targetId >>> 0, 2);
+    buf.writeUInt8(2, 6); // prueba 2 = sit (o 3 según servidor)
+    socket.write(buf);
+    output_log(0, `[SIT] enviado 0x0089 type=2: ${buf.toString('hex')}`);
+}
+
+function sendStand(socket, targetId = 0) {
+    const buf = Buffer.alloc(7);
+    buf.writeUInt16LE(0x0089, 0);
+    buf.writeUInt32LE(targetId >>> 0, 2);
+    buf.writeUInt8(3, 6); // prueba 3 = stand (o 0/2 según servidor)
+    socket.write(buf);
+    output_log(0, `[STAND] enviado 0x0089 type=3: ${buf.toString('hex')}`);
+}
+
+function sendMoveTo(socket, x, y, dir = 0) {
+    if (!socket || socket.destroyed || !socket.writable) return;
+    const [b0, b1, b2] = packCoords3(x, y, dir);
+    const buf = Buffer.alloc(5);
+    buf.writeUInt16LE(0x0085, 0);
+    buf[2] = b0;
+    buf[3] = b1;
+    buf[4] = b2;
+    socket.write(buf);
+    output_log(2, `[MOVETO] Sent 0x0085 to (${x}, ${y}) [${buf.toString('hex')}]`);
+}
 
 //-------------------------------------------------------------------------
 // HELPERS
-function output_log (level, ...args){
-    if (VERBOSE >= level){
-        console.log (...args);
+
+function formatTimeStamp(date = new Date()) {
+    const d = date instanceof Date ? date : new Date(date);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    const ms = String(d.getMilliseconds()).padStart(3, '0');
+    return `${hh}:${mm}:${ss}.${ms}`;
+}
+
+function formatLogLine(parts) {
+    return parts
+        .map((p) => (typeof p === 'string' ? p : util.inspect(p, { depth: 3, breakLength: Infinity })))
+        .join(' ');
+}
+
+function appendSessionLog(tag, parts) {
+    if (!sessionLogStream || sessionLogStream.closed) return;
+    sessionLogStream.write(`[${formatTimeStamp()}] [${tag}] ${formatLogLine(parts)}\n`);
+}
+
+function extractBeingCoords(pkt, msgId) {
+    if (!pkt) return null;
+    if (
+        (msgId === 0x0078 || msgId === 0x007b || msgId === 0x007c || msgId === 0x01d8 || msgId === 0x01d9 || msgId === 0x01da) &&
+        pkt.length >= 49
+    ) {
+        return unpackCoords3(pkt[46], pkt[47], pkt[48]);
+    }
+    return null;
+}
+
+// NOt sure if this is it, x & y in 10 bits each?
+function unpackCoords3(b0, b1, b2) {
+    const x = ((b0 << 8) | b1) >> 6;
+    const y = ((b1 & 0x3f) << 4) | (b2 >> 4);
+    const dir = b2 & 0x0f;
+    return { x, y, dir };
+}
+
+function packCoords3(x, y, dir = 0) {
+    const cx = Math.max(0, Math.min(1023, x | 0));
+    const cy = Math.max(0, Math.min(1023, y | 0));
+    const cdir = dir & 0x0f;
+
+    const top16 = (cx << 6) | ((cy >> 4) & 0x3f);
+    const b0 = (top16 >> 8) & 0xff;
+    const b1 = top16 & 0xff;
+    const b2 = ((cy & 0x0f) << 4) | cdir;
+
+    return [b0, b1, b2];
+}
+
+function formatTimeNow() {
+    const d = new Date();
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
+}
+
+function formatCoords(x, y) {
+    if (Number.isInteger(x) && Number.isInteger(y)) {
+        return `(${x}, ${y})`;
+    }
+    return '(desconocidas)';
+}
+
+function output_log(level, ...args) {
+    const line = formatLogLine(args);
+    appendSessionLog(`L${level}`, [line]);
+    if (VERBOSE >= level) {
+        console.log(...args);
     }
 }
 
@@ -684,28 +942,21 @@ function decodeChatBuffer(buf) {
     return buf.toString('latin1');
 }
 
-// Replace with a decent bell effect in the future
-function bell() {
-    if (process.stdout.isTTY) {
-        process.stdout.write('\x07');
-    }
-}
-
 function playSound(filePath) {
     const absPath = path.resolve(filePath);
 
     if (process.platform === 'linux') {
         // Prueba paplay (PulseAudio/PipeWire) y si falla, aplay (ALSA)
         execFile('paplay', [absPath], (err) => {
-            if (err) execFile('aplay', [absPath], () => {});
+            if (err) execFile('aplay', [absPath], () => { });
         });
     } else if (process.platform === 'darwin') {
-        execFile('afplay', [absPath], () => {});
+        execFile('afplay', [absPath], () => { });
     } else if (process.platform === 'win32') {
         execFile(
             'powershell',
             ['-NoProfile', '-Command', `(New-Object Media.SoundPlayer '${absPath.replace(/'/g, "''")}').PlaySync()`],
-            () => {}
+            () => { }
         );
     }
 }
