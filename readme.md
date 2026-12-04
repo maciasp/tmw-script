@@ -1,6 +1,6 @@
 ## A TMW Console client
 
-This is a simple one-file* script that connects to connects to The Mana World (TMW), a free-to-play MMORPG (It's free as in freedom too) It allows the player to connect, move and chat. To have a complete game experience it's better to use a full client like Mana, Manaplus and  Manaverse.
+This is a simple one-file* script that connects to The Mana World (TMW), a free-to-play MMORPG (It's free as in freedom too) It allows the player to connect, move and chat. To have a complete game experience it's better to use a full client like Mana, Manaplus and  Manaverse.
 
 *The only sound effect is in a separate file. However, the script can be run without it when muted. log file is generated in runtime, so it doesn't count.*
 
