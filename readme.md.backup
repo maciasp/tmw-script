@@ -1,0 +1,55 @@
+## a TMW Console client
+
+This is a simple one-file* script that connects to The MMORPG The mana world, which is free to play. It allows the player to connect, move and chat. To have a complete game experience it's better to use a full client like mana, manaplus,  manaverse.
+
+*THe only sound effect is in a separate file. However, the script can be run without it when muted.*
+
+However, there are times where a simple console application can be more useful for some purposes.
+
+### Login to TMW.
+
+Yo will need a valid TMW account to use the script. You can find the create account form at TMW home page:  
+  
+  https://www.themanaworld.org/
+  
+Your credentials, including character selection are needed as constants at the beginning of the script:  
+  
+```  
+const ACCOUNT_HOST = 'server.themanaworld.org';
+const ACCOUNT_PORT = 6901;
+const USERNAME = 'ur_login';
+const PASSWORD = 'ur_passwd';
+const TARGET_CHAR_SLOT = 0;  // Make sure you have a character.  
+
+```
+
+Other parameters will modify the behavior of the script, like log level or mute.
+
+#### Chat commands
+
+Just enter text to start chatting. Everyone around should be able to hear you. Commands will allow you to do different thinks or to take a look.  
+  
+  
+* /w [playername] [message] - Send a private message to a specific player.
+* /who - Displays a list of entities near you.
+* /online - Lists all connected players.
+* /where - Prints player's current position,
+* /sit - Sit down.
+* /stand - Stand up
+* /moveto [x] [y] - Moves to the desired coordinates in the map
+* /quit or /exit - Exits the game.
+
+
+#### TODO List
+
+There are things to do yet:
+
+* Translate to english (Comments, messages). I've been using both english and spanish without caring what language i was using.
+
+* Add some color to the output.
+
+* Check if it works in other platforms. I've only checked in Linux, terminal emulator and current version of node (24.15.0).
+
+* Be aware that i don't really know what I'm doing. This translates code from existing clients, there is some vibe coding too and just added what i felt necessary for me to have some fun playing from a prompt.
+
+* etc.

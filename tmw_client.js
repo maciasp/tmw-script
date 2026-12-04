@@ -4,6 +4,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const fs = require('fs');
 const util = require('util');
+const https = require('https');
 
 // ============================================================================
 // 1. CONFIGURACIÓN GENERAL Y DE PROTOCOLO (TmwAthena)
@@ -11,8 +12,8 @@ const util = require('util');
 const ACCOUNT_HOST = 'server.themanaworld.org';
 const ACCOUNT_PORT = 6901;
 const USERNAME = 'ur_login';
-const PASSWORD = 'ur_password';
-const TARGET_CHAR_SLOT = 1;  // Personaje elegido. Ojo, asegurarse que tienes ese personaje 
+const PASSWORD = 'ur_passwd';
+const TARGET_CHAR_SLOT = 0;  // Personaje elegido. Ojo, asegurarse que tienes ese personaje 
 
 const CHAR_BLOCK_SIZE = 106; // Tamaño de bloque por personaje en TmwAthena::CharServerRecv::readPlayerData
 const KEEP_ALIVE_INTERVAL_MS = 5000; // 12s en origen
@@ -225,7 +226,7 @@ function startLoginFlow() {
         }
     });
 
-    accountClient.on('close', (hadError) => output_log(1, `[1/3 Login] Socket cerrado (hadError=${hadError}).`));
+    accountClient.on('close', (hadError) => output_log(1, `[1/3 Login] Closed socket (hadError=${hadError}).`));
     accountClient.on('error', (err) => output_log(0, '[1/3 Login Error]:', err.message));
 }
 
@@ -488,17 +489,48 @@ function connectToMapServer(host, port, sessionData) {
                         output_log(2, `[3/3 Map] Entidad fuera de rango id=${beingId}`);
                     }
                 } else if (msgId === 0x0095) {
-                    const beingId = pkt.readUInt32LE(2);
-                    const rawName = pkt.subarray(6, 30);
-                    const nullIdx = rawName.indexOf(0x00);
-                    const nameBuf = nullIdx >= 0 ? rawName.subarray(0, nullIdx) : rawName;
-                    const name = decodeChatBuffer(nameBuf).trim();
+                    const entityId = pkt.readUInt32LE(2);
+                    const rawName = pkt.subarray(6, 30).toString('latin1');
+                    const parsed = parseEntityName(rawName);
 
-                    const entry = nearbyBeings.get(beingId);
-                    if (entry && name) {
-                        entry.name = name;
-                        output_log(2, `[3/3 Map] Nombre resuelto: ${name} (id=${beingId})`);
+                    // Suponiendo que tu Map existente se llama `tuMap` (o el nombre que uses):
+                    const entry = nearbyBeings.get(entityId) || { id: entityId };
+                    nearbyBeings.set(entityId, {
+                        ...entry,
+                        name: parsed.displayName,
+                        isWarp: parsed.isWarp,
+                        warpRefId: parsed.warpRefId
+                    });
+
+                    if (parsed.isWarp) {
+                        output_log(2, `[3/3 Map] Warp detectado: ${parsed.displayName} (id=${entityId})`);
+                    } else {
+                        output_log(2, `[3/3 Map] Nombre resuelto: ${parsed.displayName} (id=${entityId})`);
                     }
+                }
+
+
+                if (msgId === 0x0091) {
+                    const newMap = pkt.subarray(2, 18).toString('latin1').replace(/\0+$/, '');
+                    const newX = pkt.readUInt16LE(18);
+                    const newY = pkt.readUInt16LE(20);
+
+                    // Actualiza mapa/posición y limpia entidades del mapa anterior si corresponde
+                    if (typeof currentMap !== 'undefined') currentMap = newMap;
+                    if (typeof currentLocation !== 'undefined') {
+                        currentLocation.x = newX;
+                        currentLocation.y = newY;
+                        currentLocation.mapName = newMap;
+                    }
+                    if (typeof nearbyBeings !== 'undefined' && nearbyBeings instanceof Map) {
+                        nearbyBeings.clear();
+                    }
+
+                    if (mapClient && !mapClient.destroyed && mapClient.writable) {
+                        mapClient.write(Buffer.from([0x7d, 0x00]));
+                    }
+
+                    output_log(0, `[3/3 Map] Changed to (0x0091) -> ${newMap} (${newX}, ${newY}), enviado 0x007d`);
                 }
 
                 mapBuffer = mapBuffer.subarray(fixedLen);
@@ -520,6 +552,27 @@ function connectToMapServer(host, port, sessionData) {
             if (mapBuffer.length < dynLen) break;
 
             const pkt = mapBuffer.subarray(0, dynLen);
+
+            if (msgId === 0x008e) {
+                const rawText = pkt.subarray(4);
+                const text = typeof decodeChatBuffer === 'function'
+                    ? decodeChatBuffer(rawText).trim()
+                    : rawText.toString('latin1').replace(/\0+$/, '').trim();
+
+                output_log(0, `[SERVER] ${text}`);
+            }
+
+
+            if (msgId === 0x009a) {
+                const rawText = pkt.subarray(4);
+                const text = typeof decodeChatBuffer === 'function'
+                    ? decodeChatBuffer(rawText).trim()
+                    : rawText.toString('latin1').replace(/\0+$/, '').trim();
+
+                output_log(0, `[GLOBAL] ${text}`);
+                output_log(2, `[0x009a] len=${pkt.length} raw=${pkt.toString('hex')}`);
+            }
+
 
             if (msgId === PROTOCOL_CONFIG.SMSG_CHAT_ID) {
                 const chat = parseTmwChatPacket(pkt);
@@ -729,7 +782,7 @@ function notifyChatSound() {
 
 function sendMapChat(message) {
     if (!mapClient || mapClient.destroyed || !mapClient.writable) {
-        output_log(0, '[WARN] No conectado al Map Server todavía.');
+        output_log(0, '[WARN] Not connected yet to Map Server.');
         return;
     }
 
@@ -762,7 +815,7 @@ function startChatInput() {
 
         // Check before sending any command or chat
         if (!mapClient || mapClient.destroyed) {
-            output_log(0, '[CMD] Sin conexión activa con el Map Server.');
+            output_log(0, '[CMD] No active connection to Map Server.');
             return;
         }
 
@@ -789,6 +842,11 @@ function startChatInput() {
             return;
         }
 
+        if (text === '/map') {
+            drawScaledMap();
+            return;
+        }
+
         if (text === '/stand') {
             sendStand(mapClient, accountId_global);
             return;
@@ -808,6 +866,28 @@ function startChatInput() {
             output_log(0, `[MOVETO] Moving to (${x}, ${y})`);
             return;
         }
+
+        if (text === '/online') {
+            fetchOnlinePlayers();
+            return;
+        }
+
+        if (text === '/help') {
+            console.log(`* /w [playername] [message] - Send a private message to a specific player.
+* /who - Displays a list of entities near you.
+* /online - Lists all connected players.
+* /where - Prints player's current position,
+* /sit - Sit down.
+* /stand - Stand up
+* /moveto [x] [y] - Moves to the desired coordinates in the map
+* /quit or /exit - Exits the game.
+* /map - Draw a simple map with entities near the player
+* /help - Show this list of commands
+To "speak", just enter some text.`);
+            return;
+        }
+
+
 
         if (text.startsWith('/w ')) {
             const rest = text.slice(3).trim();
@@ -831,10 +911,11 @@ function startChatInput() {
             if (target && message) {
                 sendWhisper(mapClient, target, message);
             } else {
-                output_log(0, '[WHISPER] Uso: /w <nombre> <mensaje> o /w "<nombre con espacios>" <mensaje>');
+                output_log(0, '[WHISPER] Usage: /w <nombre> <mensaje> o /w "<nombre con espacios>" <mensaje>');
             }
 
             return;
+
         }
 
 
@@ -852,6 +933,86 @@ process.on('exit', () => {
 
 // "VISION" (OTHER PEOPLE MON)----------------------------------------------
 
+function isMonsterEntity(entity) {
+    if (!entity || entity.isWarp) return false;
+    if (typeof entity.isMonster === 'boolean') return entity.isMonster;
+    if (entity.type === 'monster' || entity.kind === 'monster') return true;
+    // En TmwAthena los monstruos suelen tener IDs de entidad altos (ej. >= 110000000) o jobId >= 1000
+    if (typeof entity.jobId === 'number' && entity.jobId >= 1000) return true;
+    if (typeof entity.id === 'number' && entity.id >= 110000000) return true;
+    return false;
+}
+
+function drawScaledMap(width = 70, height = 22) {
+    const cx = Number(currentLocation?.x ?? 0);
+    const cy = Number(currentLocation?.y ?? 0);
+    const mapLabel = currentLocation?.mapName || currentLocation?.map || 'mapa';
+
+    const warps = [];
+    const nonMonsters = [];
+
+    if (typeof nearbyBeings !== 'undefined' && nearbyBeings instanceof Map) {
+        for (const [, entity] of nearbyBeings) {
+            if (typeof entity?.x !== 'number' || typeof entity?.y !== 'number') continue;
+
+            if (entity.isWarp) {
+                warps.push(entity);
+            } else if (!isMonsterEntity(entity)) {
+                nonMonsters.push(entity);
+            }
+        }
+    }
+
+    // Rango escalado según todas las entidades visibles (no monstruos + warps) y tu posición
+    const allX = [cx, ...warps.map(w => w.x), ...nonMonsters.map(e => e.x)];
+    const allY = [cy, ...warps.map(w => w.y), ...nonMonsters.map(e => e.y)];
+
+    const minX = Math.min(...allX) - 2;
+    const maxX = Math.max(...allX) + 2;
+    const minY = Math.min(...allY) - 2;
+    const maxY = Math.max(...allY) + 2;
+
+    const spanX = Math.max(1, maxX - minX);
+    const spanY = Math.max(1, maxY - minY);
+
+    const grid = Array.from({ length: height }, () => Array(width).fill(' '));
+
+    const toCol = (x) => Math.min(width - 1, Math.max(0, Math.round(((x - minX) / spanX) * (width - 1))));
+    const toRow = (y) => Math.min(height - 1, Math.max(0, Math.round(((y - minY) / spanY) * (height - 1))));
+
+    const putText = (col, row, text) => {
+        const start = Math.min(width - text.length, Math.max(0, col));
+        for (let i = 0; i < text.length; i++) {
+            if (start + i >= 0 && start + i < width) {
+                grid[row][start + i] = text[i];
+            }
+        }
+    };
+
+    // 1. Entidades que no son monstruos con su nombre
+    for (const e of nonMonsters) {
+        const label = e.name || `ID:${e.id}`;
+        putText(toCol(e.x), toRow(e.y), label);
+    }
+
+    // 2. Warps visibles como (WARP x y)
+    for (const w of warps) {
+        putText(toCol(w.x), toRow(w.y), `(WARP ${w.x} ${w.y})`);
+    }
+
+    // 3. Tu posición
+    putText(toCol(cx), toRow(cy), `@ (${cx}, ${cy})`);
+
+    const lines = [
+        `=== ${mapLabel} | Tú: (${cx}, ${cy}) | Rango X:[${minX}..${maxX}] Y:[${minY}..${maxY}] ===`,
+        ...grid.map(row => row.join(''))
+    ];
+
+    output_log(0, lines.join('\n'));
+}
+
+
+
 function requestBeingName(beingId) {
     if (!mapClient || mapClient.destroyed || !mapClient.writable) return;
     const buf = Buffer.alloc(6);
@@ -862,11 +1023,11 @@ function requestBeingName(beingId) {
 
 function printNearbyBeings() {
     if (nearbyBeings.size === 0) {
-        output_log(0, '[NEARBY] No hay entidades registradas alrededor ahora mismo.');
+        output_log(0, '[NEARBY] No entities found near.');
         return;
     }
 
-    output_log(0, `[NEARBY] Entidades alrededor (${nearbyBeings.size}):`);
+    output_log(0, `[NEARBY] Found entities (${nearbyBeings.size}):`);
     for (const b of nearbyBeings.values()) {
         const label = b.name ? b.name : '(nombre pendiente)';
         const posLabel = formatCoords(b.x, b.y);
@@ -877,8 +1038,53 @@ function printNearbyBeings() {
 function printWhere() {
     const mapLabel = currentLocation.mapName || '(desconocido)';
     const posLabel = formatCoords(currentLocation.x, currentLocation.y);
-    output_log(0, `[WHERE] Mapa: ${mapLabel} | Posición: ${posLabel}`);
+    output_log(0, `[WHERE] Map: ${mapLabel} | Posición: ${posLabel}`);
 }
+
+function fetchOnlinePlayers(url = 'https://server.themanaworld.org/online.txt') {
+    https.get(url, (res) => {
+        if (res.statusCode !== 200) {
+            output_log(0, `[ONLINE] HTTP Error ${res.statusCode} al consultar ${url}`);
+            res.resume();
+            return;
+        }
+
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { data += chunk; });
+        res.on('end', () => {
+            const lines = data.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+            const sepIdx = lines.findIndex((l) => l.startsWith('---'));
+            const players = sepIdx >= 0
+                ? lines.slice(sepIdx + 1).filter((l) => !/players? (is|are) online/i.test(l))
+                : lines;
+
+            output_log(0, `[ONLINE] Connected (${players.length}): ${players.join(', ') || 'ninguno'}`);
+        });
+    }).on('error', (err) => {
+        output_log(0, `[ONLINE] Network error: ${err.message}`);
+    });
+}
+
+function parseEntityName(rawName) {
+    const clean = rawName.replace(/\0+$/, '');
+    const warpMatch = clean.match(/^w\x06(\d+)$/);
+
+    if (warpMatch) {
+        return {
+            isWarp: true,
+            warpRefId: Number(warpMatch[1]),
+            displayName: `Warp# ${warpMatch[1]}`
+        };
+    }
+
+    return {
+        isWarp: false,
+        warpRefId: null,
+        displayName: clean
+    };
+}
+
 
 // Movement commands and fns ------------------------------------------------------
 
@@ -897,7 +1103,7 @@ function sendSit(socket, targetId = 0) {
     buf.writeUInt32LE(targetId >>> 0, 2);
     buf.writeUInt8(2, 6); // prueba 2 = sit (o 3 según servidor)
     socket.write(buf);
-    output_log(0, `[SIT] enviado 0x0089 type=2: ${buf.toString('hex')}`);
+    output_log(0, `[SIT] command sent 0x0089 type=2: ${buf.toString('hex')}`);
 }
 
 function sendStand(socket, targetId = 0) {
@@ -906,7 +1112,7 @@ function sendStand(socket, targetId = 0) {
     buf.writeUInt32LE(targetId >>> 0, 2);
     buf.writeUInt8(3, 6); // prueba 3 = stand (o 0/2 según servidor)
     socket.write(buf);
-    output_log(0, `[STAND] enviado 0x0089 type=3: ${buf.toString('hex')}`);
+    output_log(0, `[STAND] comman sent 0x0089 type=3: ${buf.toString('hex')}`);
 }
 
 function sendMoveTo(socket, x, y, dir = 0) {
