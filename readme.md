@@ -45,7 +45,7 @@ Just type some text to start chatting. Everyone nearby should be able to hear yo
 
 There are many things to do yet. Some of them would be:
 
-* Translate commets to English. I've been using both english and spanish without paying attention to which language I was using.
+* Translate comments to English. I've been using both english and spanish without paying attention to which language I was using.
 
 * Add some color to the output.
 
