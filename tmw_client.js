@@ -12,8 +12,9 @@ const https = require('https');
 const ACCOUNT_HOST = 'server.themanaworld.org';
 const ACCOUNT_PORT = 6901;
 const USERNAME = 'ur_login';
-const PASSWORD = 'ur_passwd';
-const TARGET_CHAR_SLOT = 0;  // Personaje elegido. Ojo, asegurarse que tienes ese personaje 
+const PASSWORD = 'ur_password';
+const TARGET_CHAR_SLOT = 1;  // Personaje elegido. Ojo, asegurarse que tienes ese personaje 
+const ATTACK_RANGE = 1; // 1 tile for melee; increase if using ranged/longer reach (i.e. bows, sling, Scythe)
 
 const CHAR_BLOCK_SIZE = 106; // Tamaño de bloque por personaje en TmwAthena::CharServerRecv::readPlayerData
 const KEEP_ALIVE_INTERVAL_MS = 5000; // 12s en origen
@@ -162,13 +163,17 @@ let accountClient = null;
 let accountId_global = null;
 let charClient = null;
 let mapClient = null;
-
 let currentLocation = {
     mapName: null,
     x: null,
     y: null,
     updatedAt: null,
 };
+let pendingAttack = null;   // Attack status variables
+let activeWalk = null;
+let activeMoveGoal = null;  // No usamos, eliminar
+
+
 
 // ============================================================================
 // PASO 1: LOGIN SERVER (0x0064 -> 0x0063 / 0x0069)
@@ -352,31 +357,57 @@ function connectToMapServer(host, port, sessionData) {
     let lastServerTick = 0;
     let keepAliveTimer = null;
 
+    function trackBeing(beingId, packetType, coords = null, jobId = null) {
+        const myId = getSelfEntityId(null);
+        if (!beingId || (typeof myId === 'number' && beingId === myId)) return;
 
-    function trackBeing(beingId, packetType, coords = null) {
-        if (!beingId || beingId === sessionData.charId) return;
         const isNew = !nearbyBeings.has(beingId);
         const current = nearbyBeings.get(beingId) || {
             id: beingId,
             name: null,
+            jobId: null,
+            job: null,
+            isMonster: false,
             packetType,
             x: null,
             y: null,
             lastSeen: Date.now(),
         };
+
         current.packetType = packetType;
         current.lastSeen = Date.now();
+
+        if (typeof jobId === 'number' && jobId > 0) {
+            current.jobId = jobId;
+            if (isMonsterJob(jobId)) {
+                current.job = 'monster';
+                current.isMonster = true;
+            }
+        }
+
+        if (
+            !current.isMonster &&
+            current.job !== 'monster' &&
+            !current.isWarp &&
+            typeof current.id === 'number' &&
+            current.id >= 110000000
+        ) {
+            current.job = 'npc';
+        }
+
         if (coords && Number.isInteger(coords.x) && Number.isInteger(coords.y)) {
             current.x = coords.x;
             current.y = coords.y;
         }
+
         nearbyBeings.set(beingId, current);
 
         if (isNew) {
-            output_log(2, `[3/3 Map] Nueva entidad visible id=${beingId} (pkt 0x${packetType.toString(16).padStart(4, '0')})`);
+            output_log(2, `[3/3 Map] New Entity Visible id=${beingId} (pkt 0x${packetType.toString(16).padStart(4, '0')})`);
             requestBeingName(beingId);
         }
     }
+
 
     function sendMapPing(tickValue, reason = 'ping') {
         if (!mapClient || mapClient.destroyed || PROTOCOL_CONFIG.CMSG_MAP_PING_ID === null) return;
@@ -482,13 +513,81 @@ function connectToMapServer(host, port, sessionData) {
                 if (msgId === 0x0078 || msgId === 0x007b || msgId === 0x007c || msgId === 0x01d8 || msgId === 0x01d9 || msgId === 0x01da) {
                     const beingId = pkt.readUInt32LE(2);
                     const coords = extractBeingCoords(pkt, msgId);
-                    trackBeing(beingId, msgId, coords);
-                } else if (msgId === 0x0080) {
+                    const jobId = extractBeingJob(pkt, msgId);
+
+                    trackBeing(beingId, msgId, coords, jobId);
+                }
+
+
+                else if (msgId === 0x0080) {
                     const beingId = pkt.readUInt32LE(2);
-                    if (nearbyBeings.delete(beingId)) {
+                    const deadEntity = nearbyBeings.get(beingId);
+                    const wasTarget = pendingAttack && pendingAttack.targetId === beingId;
+
+                    if (wasTarget) {
+                        nearbyBeings.delete(beingId);
+                        const label = deadEntity?.name ? `${deadEntity.name} (${beingId})` : `ID ${beingId}`;
+                        cancelAttackAction(`${label} died! Action ended.`);
+                    } else if (nearbyBeings.delete(beingId)) {
                         output_log(2, `[3/3 Map] Entidad fuera de rango id=${beingId}`);
                     }
-                } else if (msgId === 0x0095) {
+                }
+
+
+                if (msgId === 0x008a) {
+                    const srcId = pkt.readUInt32LE(2);
+                    const targetId = pkt.readUInt32LE(6);
+                    const sdelay = pkt.readUInt32LE(14);
+                    const damage = pkt.readUInt16LE(22);
+                    const actionType = pkt.readUInt8(26);
+                    const myId = typeof getSelfEntityId === 'function'
+                        ? getSelfEntityId(sessionData?.charId)
+                        : null;
+
+                    const srcEntity = typeof nearbyBeings !== 'undefined' && nearbyBeings instanceof Map
+                        ? nearbyBeings.get(srcId)
+                        : null;
+                    const targetEntity = typeof nearbyBeings !== 'undefined' && nearbyBeings instanceof Map
+                        ? nearbyBeings.get(targetId)
+                        : null;
+
+                    const srcLabel = srcEntity?.name ? `${srcEntity.name} (${srcId})` : `ID ${srcId}`;
+                    const targetLabel = targetEntity?.name ? `${targetEntity.name} (${targetId})` : `ID ${targetId}`;
+
+                    // 1) Ataque recibido por el jugador
+                    if (typeof myId === 'number' && targetId === myId && srcId !== myId) {
+                        if (actionType === 0x0b || damage === 0) {
+                            output_log(1, `[DAMAGE IN] Missed attack from ${srcLabel}.`);
+                        } else {
+                            output_log(0, `[DAMAGE IN] Took ${damage} damage from ${srcLabel}.`);
+                        }
+                    }
+
+                    // 2) Ataque realizado por el jugador o contra el objetivo actual
+                    if (
+                        (typeof myId === 'number' && srcId === myId) ||
+                        (pendingAttack && targetId === pendingAttack.targetId)
+                    ) {
+                        if (actionType === 0x0b || damage === 0) {
+                            output_log(0, `[ATTACK] Missed ${targetLabel}.`);
+                        } else {
+                            output_log(0, `[ATTACK] Dealt ${damage} damage to ${targetLabel}.`);
+                        }
+                    }
+
+                    // 3) Continuar el ciclo sin matar pendingAttack si faltan datos momentáneos
+                    if (pendingAttack && targetId === pendingAttack.targetId) {
+                        if (targetEntity && Number.isInteger(targetEntity.x) && Number.isInteger(targetEntity.y)) {
+                            const nextDelay = Number.isFinite(sdelay) && sdelay > 0 ? sdelay : undefined;
+                            if (!tryAttackIfInRange(pendingAttack.socket, targetEntity, nextDelay)) {
+                                moveTowardEntity(pendingAttack.socket, targetEntity);
+                            }
+                        }
+                    }
+                }
+
+
+                else if (msgId === 0x0095) {
                     const entityId = pkt.readUInt32LE(2);
                     const rawName = pkt.subarray(6, 30).toString('latin1');
                     const parsed = parseEntityName(rawName);
@@ -602,7 +701,7 @@ function connectToMapServer(host, port, sessionData) {
 }
 
 // ============================================================================
-// PARSERS, CHAT Y CONSTRUCTORES (TmwAthena)
+// PARSERS, CHAT & Buillders (TmwAthena)
 // ============================================================================
 function parseTmwChatPacket(pkt) {
     const senderId = pkt.length >= 8 ? pkt.readUInt32LE(4) : 0;
@@ -765,8 +864,10 @@ function buildMapServerConnect({ packetId, accountId, charId, sessionId1, sessio
     buf.writeUInt8(gender & 0xff, 18);
     return buf;
 }
-// ----------------------------------------------------------
-// Chat FNS and launch
+// ------------------------------------------------------------------
+// Other Chat FNS and launcher
+// ------------------------------------------------------------------
+
 
 let lastSoundAt = 0;
 const SOUND_COOLDOWN_MS = 1500;
@@ -852,6 +953,11 @@ function startChatInput() {
             return;
         }
 
+        if (text === '/attack') {
+            beginAttackAction(mapClient, accountId_global);
+            return
+        }
+
         if (text === '/moveto' || text.startsWith('/moveto ')) {
             const parts = text.slice('/moveto'.length).trim().split(/\s+/);
             const x = Number.parseInt(parts[0], 10);
@@ -886,8 +992,6 @@ function startChatInput() {
 To "speak", just enter some text.`);
             return;
         }
-
-
 
         if (text.startsWith('/w ')) {
             const rest = text.slice(3).trim();
@@ -930,8 +1034,9 @@ process.on('exit', () => {
 });
 
 
-
-// "VISION" (OTHER PEOPLE MON)----------------------------------------------
+//----------------------------------------------------------------------------
+// "VISION" (OTHER PEOPLE MON)
+// ---------------------------------------------------------------------------
 
 function isMonsterEntity(entity) {
     if (!entity || entity.isWarp) return false;
@@ -1021,6 +1126,32 @@ function requestBeingName(beingId) {
     mapClient.write(buf);
 }
 
+function getEntityType(entity) {
+    if (!entity) return 'unknown';
+    if (entity.isWarp) return 'warp';
+
+    if (
+        entity.job === 'monster' ||
+        entity.isMonster === true ||
+        (typeof entity.jobId === 'number' && entity.jobId >= 1000 && entity.jobId < 2000)
+    ) {
+        return 'monster';
+    }
+
+    if (
+        entity.job === 'player' ||
+        (typeof entity.id === 'number' && entity.id > 0 && entity.id < 10000000)
+    ) {
+        return 'player';
+    }
+
+    if (entity.job === 'npc' || entity.isNpc === true) {
+        return 'npc';
+    }
+
+    return 'unknown';
+}
+
 function printNearbyBeings() {
     if (nearbyBeings.size === 0) {
         output_log(0, '[NEARBY] No entities found near.');
@@ -1030,8 +1161,9 @@ function printNearbyBeings() {
     output_log(0, `[NEARBY] Found entities (${nearbyBeings.size}):`);
     for (const b of nearbyBeings.values()) {
         const label = b.name ? b.name : '(nombre pendiente)';
+        const type = getEntityType(b);
         const posLabel = formatCoords(b.x, b.y);
-        output_log(0, `  - ${label} [id=${b.id}] @ ${posLabel}`);
+        output_log(0, `  - ${label} [${type}] [id=${b.id}] @ ${posLabel}`);
     }
 }
 
@@ -1085,17 +1217,9 @@ function parseEntityName(rawName) {
     };
 }
 
-
-// Movement commands and fns ------------------------------------------------------
-
-function handlePlayerMove(pkt) {
-    if (!pkt || pkt.length < 12) return;
-    const { from, to } = unpackMoveCoords6(pkt, 6);
-    currentLocation.x = to.x;
-    currentLocation.y = to.y;
-    currentLocation.updatedAt = Date.now();
-    output_log(2, `[0x0087] Moviendo de (${from.x}, ${from.y}) a (${to.x}, ${to.y})`);
-}
+// --------------------------------------------------------------------------------
+// Movement commands and attacks
+// --------------------------------------------------------------------------------
 
 function sendSit(socket, targetId = 0) {
     const buf = Buffer.alloc(7);
@@ -1126,6 +1250,277 @@ function sendMoveTo(socket, x, y, dir = 0) {
     socket.write(buf);
     output_log(2, `[MOVETO] Sent 0x0085 to (${x}, ${y}) [${buf.toString('hex')}]`);
 }
+
+// ATK
+
+function cancelAttackAction(message = 'Target disappeared. Action ended.') {
+    pendingAttack = null;
+    activeMoveGoal = null;
+    output_log(0, `[ATTACK] ${message}`);
+}
+
+function sendAttackPacket(socket, targetId, actionType = 0) {
+    if (!socket || socket.destroyed || !socket.writable) return false;
+
+    const pkt = Buffer.alloc(7);
+    pkt.writeUInt16LE(0x0089, 0);
+    pkt.writeUInt32LE(Number(targetId), 2);
+    pkt.writeUInt8(actionType, 6);
+
+    socket.write(pkt);
+    return true;
+}
+
+function getSelfEntityId(selfId) {
+    if (typeof selfId === 'number') return selfId;
+    if (typeof sessionData !== 'undefined' && typeof sessionData?.charId === 'number') {
+        return sessionData.charId;
+    }
+    if (typeof accountId_global === 'number') return accountId_global;
+    return null;
+}
+
+function isMonsterJob(jobId) {
+    return typeof jobId === 'number' && jobId >= 1000 && jobId < 2000;
+}
+
+function isEnemyCandidate(entity, selfId = null) {
+    if (!entity || entity.isWarp) return false;
+    if (typeof entity.id !== 'number') return false;
+
+    const myId = getSelfEntityId(selfId);
+    if (typeof myId === 'number' && entity.id === myId) return false;
+
+    if (!Number.isInteger(entity.x) || !Number.isInteger(entity.y)) return false;
+
+    if (entity.job === 'monster' || entity.isMonster === true) {
+        return true;
+    }
+
+    if (isMonsterJob(entity.jobId)) {
+        return true;
+    }
+
+    return false;
+}
+
+function findNearestEnemy(selfId = null) {
+    if (typeof nearbyBeings === 'undefined' || !(nearbyBeings instanceof Map)) {
+        output_log(0, '[ATTACK-DBG] nearbyBeings is not a Map.');
+        return null;
+    }
+
+    const cx = Number(currentLocation?.x ?? 0);
+    const cy = Number(currentLocation?.y ?? 0);
+
+    let best = null;
+    let bestDist = Infinity;
+
+    for (const [, entity] of nearbyBeings) {
+        if (!isEnemyCandidate(entity, selfId)) {
+            output_log(
+                2,
+                `[ATTACK-DBG] Skip id=${entity.id} name="${entity.name || ''}" pos=(${entity.x},${entity.y}) jobId=${entity.jobId} job=${entity.job} isMonster=${entity.isMonster}`
+            );
+            continue;
+        }
+
+        const dx = Math.abs(entity.x - cx);
+        const dy = Math.abs(entity.y - cy);
+        const dist = Math.max(dx, dy);
+
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = { entity, dist };
+        }
+    }
+
+    return best;
+}
+
+
+function moveTowardEntity(socket, entity, range = ATTACK_RANGE) {
+    if (!socket || !entity || !Number.isInteger(entity.x) || !Number.isInteger(entity.y)) {
+        return;
+    }
+
+    const pos = getEffectivePlayerPos();
+    const dx = entity.x - pos.x;
+    const dy = entity.y - pos.y;
+    const dist = Math.max(Math.abs(dx), Math.abs(dy));
+
+    if (dist <= range) {
+        return;
+    }
+
+    // Casilla adyacente más cercana dentro del alcance
+    const stepX = dx === 0 ? 0 : Math.sign(dx);
+    const stepY = dy === 0 ? 0 : Math.sign(dy);
+    const goalX = entity.x - stepX * Math.min(range, Math.abs(dx));
+    const goalY = entity.y - stepY * Math.min(range, Math.abs(dy));
+
+    // Si ya hay un movimiento en curso hacia ese mismo destino y aún no ha terminado, no reenviar 0x0085
+    if (
+        activeMoveGoal &&
+        activeMoveGoal.x === goalX &&
+        activeMoveGoal.y === goalY &&
+        activeWalk &&
+        !activeWalk.settled
+    ) {
+        return;
+    }
+
+    activeMoveGoal = { x: goalX, y: goalY };
+    sendMoveTo(socket, goalX, goalY);
+}
+
+function tryAttackIfInRange(socket, entity) {
+    const cx = Number(currentLocation?.x ?? 0);
+    const cy = Number(currentLocation?.y ?? 0);
+    const dist = Math.max(Math.abs(entity.x - cx), Math.abs(entity.y - cy));
+    const label = entity.name ? `${entity.name} (${entity.id})` : `ID ${entity.id}`;
+
+    if (dist <= ATTACK_RANGE) {
+        if (sendAttackPacket(socket, entity.id, 0)) {
+            output_log(0, `[ATTACK] Attacking ${label} at (${entity.x}, ${entity.y}) [dist=${dist}].`);
+            return true;
+        }
+        output_log(0, '[ATTACK] Map socket is not writable.');
+    }
+
+    return false;
+}
+
+function onPlayerPositionUpdated() {
+    if (!pendingAttack) return;
+
+    const entity =
+        typeof nearbyBeings !== 'undefined' && nearbyBeings instanceof Map
+            ? nearbyBeings.get(pendingAttack.targetId)
+            : null;
+
+    if (!entity || !Number.isInteger(entity.x) || !Number.isInteger(entity.y)) {
+        return;
+    }
+
+    if (!tryAttackIfInRange(pendingAttack.socket, entity)) {
+        moveTowardEntity(pendingAttack.socket, entity, ATTACK_RANGE);
+    }
+}
+
+
+function onEntityOutOfRange(entityId, { silent = false } = {}) {
+    if (typeof nearbyBeings !== 'undefined' && nearbyBeings instanceof Map) {
+        nearbyBeings.delete(entityId);
+    }
+
+    if (pendingAttack && pendingAttack.targetId === entityId) {
+        if (silent) {
+            pendingAttack = null;
+            activeMoveGoal = null;
+        } else {
+            cancelAttackAction(`Target ${entityId} disappeared. Action ended.`);
+        }
+    }
+}
+
+function handlePlayerMove(pkt) {
+    if (!pkt || pkt.length < 12) return;
+    const { from, to } = unpackMoveCoords6(pkt, 6);
+    const now = Date.now();
+    const tick = pkt.length >= 6 ? pkt.readUInt32LE(2) : null;
+
+    const steps = Math.max(Math.abs(to.x - from.x), Math.abs(to.y - from.y));
+    const stepMs = 150;
+    const durationMs = steps * stepMs;
+
+    // Parte del origen real reportado por el servidor en este 0x0087
+    currentLocation.x = from.x;
+    currentLocation.y = from.y;
+    currentLocation.updatedAt = now;
+
+    activeWalk = {
+        from: { x: from.x, y: from.y },
+        to: { x: to.x, y: to.y },
+        startTick: tick,
+        startedAt: now,
+        stepMs,
+        durationMs,
+        settled: false
+    };
+
+    if (typeof notifyMoveAck === 'function') {
+        notifyMoveAck(from.x, from.y, to.x, to.y);
+    }
+
+    output_log(2, `[0x0087] Moving from (${from.x}, ${from.y}) to (${to.x}, ${to.y})`);
+
+    if (pendingAttack) {
+        const entity =
+            typeof nearbyBeings !== 'undefined' && nearbyBeings instanceof Map
+                ? nearbyBeings.get(pendingAttack.targetId)
+                : null;
+
+        if (!entity || !Number.isInteger(entity.x) || !Number.isInteger(entity.y)) {
+            return;
+        }
+
+        const dist = Math.max(Math.abs(entity.x - to.x), Math.abs(entity.y - to.y));
+        if (dist <= ATTACK_RANGE) {
+            onPlayerPositionUpdated();
+        }
+    }
+}
+
+function getEffectivePlayerPos(now = Date.now()) {
+    if (!activeWalk) {
+        return { x: currentLocation.x, y: currentLocation.y };
+    }
+
+    if (activeWalk.settled || activeWalk.durationMs <= 0) {
+        currentLocation.x = activeWalk.to.x;
+        currentLocation.y = activeWalk.to.y;
+        activeWalk.settled = true;
+        return { x: currentLocation.x, y: currentLocation.y };
+    }
+
+    const progress = Math.min(1, Math.max(0, (now - activeWalk.startedAt) / activeWalk.durationMs));
+    const x = Math.round(activeWalk.from.x + (activeWalk.to.x - activeWalk.from.x) * progress);
+    const y = Math.round(activeWalk.from.y + (activeWalk.to.y - activeWalk.from.y) * progress);
+
+    if (progress >= 1) {
+        currentLocation.x = activeWalk.to.x;
+        currentLocation.y = activeWalk.to.y;
+        activeWalk.settled = true;
+    }
+
+    return { x, y };
+}
+
+
+function beginAttackAction(socket, selfId) {
+    const target = findNearestEnemy(selfId);
+    if (!target) {
+        output_log(0, '[ATTACK] No nearby enemy found.');
+        return;
+    }
+    const { entity, dist } = target;
+    const label = entity.name ? `${entity.name} (${entity.id})` : `ID ${entity.id}`;
+
+    if (dist <= ATTACK_RANGE) {
+        tryAttackIfInRange(socket, entity);
+        return;
+    }
+    pendingAttack = { targetId: entity.id, socket, selfId };
+    const step = moveTowardEntity(socket, entity, ATTACK_RANGE);
+    if (step && !step.alreadyInRange) {
+        output_log(0, `[ATTACK] Moving closer to ${label} (${entity.x}, ${entity.y}) -> (${step.x}, ${step.y}) [dist=${dist}].`);
+    }
+}
+
+
+
+
 
 //-------------------------------------------------------------------------
 // HELPERS
@@ -1166,12 +1561,35 @@ function extractBeingCoords(pkt, msgId) {
         return unpackMoveCoords6(pkt, 50).to;
     }
 
+    if (msgId === 0x007b && pkt.length >= 55) {
+        return unpackMoveCoords6(pkt, 50).to;
+    }
+
     if (
-        (msgId === 0x0078 || msgId === 0x007b || msgId === 0x007c || msgId === 0x01d8 || msgId === 0x01d9) &&
+        (msgId === 0x0078 || msgId === 0x007c || msgId === 0x01d8 || msgId === 0x01d9) &&
         pkt.length >= 49
     ) {
         return unpackCoords3(pkt[46], pkt[47], pkt[48]);
     }
+
+    return null;
+}
+
+function extractBeingJob(pkt, msgId) {
+    if (!pkt || pkt.length < 16) return null;
+
+    if (
+        msgId === 0x0078 ||
+        msgId === 0x007b ||
+        msgId === 0x007c ||
+        msgId === 0x01d8 ||
+        msgId === 0x01d9 ||
+        msgId === 0x01da
+    ) {
+        const jobId = pkt.readUInt16LE(14);
+        return jobId > 0 ? jobId : null;
+    }
+
     return null;
 }
 

@@ -45,17 +45,23 @@ Just type some text to start chatting. Everyone nearby should be able to hear yo
 
 There are many things to do yet. Some of them would be:
 
-* Translate commets to English. I've been using both english and spanish without paying attention to which language I was using.
+* Translate comments to English. I've been using both english and spanish without paying attention to which language I was using.
 
 * Add some color to the output.
 
-* Check whether it works on other platforms. I've only tested it on Linux, in a terminal emulator, with Node.js 24.15.0.
+* Check whether it works on other platforms. I've only tested it on Linux, and android phones with acode's terminal using Node.js 24.xx.xx.
 
 * Clean up the code. It really really needs it.
 
 * Add an option not to store the log.
-
+  (i.e. : const LOG_ACTIONS = true;)
 * Input credentials in command line,
+
+* Change look direction without moving.
+
+* Notify when you die and respawn...
+
+* Fix the buggy move-attack option
 
 * etc.
 
