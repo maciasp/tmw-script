@@ -29,9 +29,22 @@ const LOG_LEVEL = {
 // Cambiar la flag a "a" para añadir al final en lugar de reescribir
 const sessionLogStream = fs.createWriteStream('tmw_session.log', { flags: 'w' });
 
-
 const VERBOSE = LOG_LEVEL.NORMAL;
 const MUTE = false;
+const USE_COLORS = true;
+const COLORS = {
+    reset : '\x1b[0m',
+    dim : '\x1b[2m',
+    bold : '\x1b[1m',
+    red : '\x1b[31m',
+    green : '\x1b[32m',
+    yellow : '\x1b[33m',
+    blue : '\x1b[34m',
+    magenta : '\x1b[35m',
+    cyan : '\x1b[36m',
+};
+
+
 const BELL_SOUND = 'bell_snd.wav'
 const PROTOCOL_CONFIG = {
     CLIENT_PROTOCOL_VERSION: 0,
@@ -722,8 +735,8 @@ function onBeingEmotion(pkt) {
         9: "😝",
         11: "😡",
         12: "😠",
-        0x6d : "😱",
-        0x7a : "😝",
+        0x6d: "😱",
+        0x7a: "😝",
     }
 
     if (!Buffer.isBuffer(pkt) || pkt.length < 7) return;
@@ -741,7 +754,7 @@ function onBeingEmotion(pkt) {
 
     const binStr = val.toString(2).padStart(8, '0');
 
-    const emojiCode = knownEmojis[val]? knownEmojis[val] : "";
+    const emojiCode = knownEmojis[val] ? knownEmojis[val] : "";
     output_log(0, `[EMOTE IN] ${label} -> ${emojiCode} (0x${val.toString(16)}, 0b${binStr})`);
 }
 
@@ -821,6 +834,7 @@ function sendWhisper(socket, targetName, message) {
     msgBuf.copy(pkt, 28);
 
     socket.write(pkt);
+    output_log(0, `[WHISPER SENT] <${targetName}> : ${message}`);
     output_log(2, `[WHISPER SENT] To: ${targetName} | Msg: ${message} [${pkt.toString('hex')}]`);
     return true;
 }
@@ -1786,11 +1800,19 @@ function formatCoords(x, y) {
     return '(desconocidas)';
 }
 
+function highlightBrackets (line){
+    return line.replace(/\[[^\]]+\]/g, match => `${COLORS.yellow}${match}${COLORS.reset}`);
+}
+
 function output_log(level, ...args) {
     const line = formatLogLine(args);
     appendSessionLog(`L${level}`, [line]);
     if (VERBOSE >= level) {
-        console.log(...args);
+        if (USE_COLORS) {
+            console.log(`${COLORS.bold}${highlightBrackets(line)}${COLORS.reset}`);
+        } else {
+            console.log(...args);
+        }
     }
 }
 

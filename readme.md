@@ -49,7 +49,9 @@ There are many things to do yet. Some of them would be:
 
 * Translate comments to English. I've been using both english and spanish without paying attention to which language I was using.
 
-* Add some color to the output.
+* Improve on output coloring.
+
+* Better format for level 0 logs (console output)
 
 * Check whether it works on other platforms. I've only tested it on Linux, and android phones with acode's terminal using Node.js 24.xx.xx.
 
@@ -59,13 +61,11 @@ There are many things to do yet. Some of them would be:
   (i.e. : const LOG_ACTIONS = true;)
 * Input credentials in command line,
 
-* Change look direction without moving.
-
 * Notify when you die and respawn...
 
 * Fix the buggy move-attack option
 
-* Review messages and log levels
+* Review messages and log levels.
 
 * Add a more comprehensive list of emotes / emoji
 
