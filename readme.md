@@ -35,6 +35,7 @@ Just type some text to start chatting. Everyone nearby should be able to hear yo
 * /where - Show your current position.
 * /sit - Sit down.
 * /stand - Stand up.
+* /face [left|up|right|down] - face direction.
 * /moveto [x] [y] - Move to the given coordinates on the map.
 * /map - Draw a simple map showing the entities near you.
 * /help - Show this list of commands.
@@ -62,6 +63,8 @@ There are many things to do yet. Some of them would be:
 * Notify when you die and respawn...
 
 * Fix the buggy move-attack option
+
+* Review messages and log levels
 
 * etc.
 

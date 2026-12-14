@@ -973,6 +973,12 @@ function startChatInput() {
             return;
         }
 
+        if (line === '/face' || line.startsWith('/face ')) {
+            const dirArg = line.slice('/face'.length);
+            handleFaceCommand(dirArg, mapClient);
+            return;
+        }
+
         if (text === '/online') {
             fetchOnlinePlayers();
             return;
@@ -1201,7 +1207,6 @@ function fetchOnlinePlayers(url = 'https://server.themanaworld.org/online.txt') 
 function parseEntityName(rawName) {
     const clean = rawName.replace(/\0+$/, '');
     const warpMatch = clean.match(/^w\x06(\d+)$/);
-
     if (warpMatch) {
         return {
             isWarp: true,
@@ -1209,7 +1214,6 @@ function parseEntityName(rawName) {
             displayName: `Warp# ${warpMatch[1]}`
         };
     }
-
     return {
         isWarp: false,
         warpRefId: null,
@@ -1220,6 +1224,43 @@ function parseEntityName(rawName) {
 // --------------------------------------------------------------------------------
 // Movement commands and attacks
 // --------------------------------------------------------------------------------
+
+// Ajusta qué clave corresponde a 1, 2, 4 y 8 según el orden en que probaste las direcciones
+
+
+function sendChangeDirection(socket, dirCode) {
+    if (!socket || socket.destroyed || !socket.writable) {
+        output_log(1, '[FACE] Map socket not available.');
+        return false;
+    }
+    const pkt = Buffer.alloc(5);
+    pkt.writeUInt16LE(0x009b, 0);
+    pkt.writeUInt16LE(0, 2);
+    pkt.writeUInt8(dirCode, 4);
+    socket.write(pkt);
+    output_log(2, `[FACE] Sent 0x009b dir=${dirCode} [${pkt.toString('hex')}]`);
+    return true;
+}
+
+function handleFaceCommand(rawArg, mapSocket) {
+    const FACE_DIRECTIONS = {
+        down: 1,
+        left: 2,
+        up: 4,
+        right: 8
+    };
+    const arg = String(rawArg || '').trim().toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(FACE_DIRECTIONS, arg)) {
+        output_log(0, '[FACE] Usage: /face <left|right|up|down>');
+        return false;
+    }
+    const dirCode = FACE_DIRECTIONS[arg];
+    const ok = sendChangeDirection(mapSocket, dirCode);
+    if (ok) {
+        output_log(0, `[FACE] Facing ${arg} (${dirCode}).`);
+    }
+    return ok;
+}
 
 function sendSit(socket, targetId = 0) {
     const buf = Buffer.alloc(7);
@@ -1261,12 +1302,10 @@ function cancelAttackAction(message = 'Target disappeared. Action ended.') {
 
 function sendAttackPacket(socket, targetId, actionType = 0) {
     if (!socket || socket.destroyed || !socket.writable) return false;
-
     const pkt = Buffer.alloc(7);
     pkt.writeUInt16LE(0x0089, 0);
     pkt.writeUInt32LE(Number(targetId), 2);
     pkt.writeUInt8(actionType, 6);
-
     socket.write(pkt);
     return true;
 }
@@ -1287,20 +1326,15 @@ function isMonsterJob(jobId) {
 function isEnemyCandidate(entity, selfId = null) {
     if (!entity || entity.isWarp) return false;
     if (typeof entity.id !== 'number') return false;
-
     const myId = getSelfEntityId(selfId);
     if (typeof myId === 'number' && entity.id === myId) return false;
-
     if (!Number.isInteger(entity.x) || !Number.isInteger(entity.y)) return false;
-
     if (entity.job === 'monster' || entity.isMonster === true) {
         return true;
     }
-
     if (isMonsterJob(entity.jobId)) {
         return true;
     }
-
     return false;
 }
 
@@ -1309,13 +1343,10 @@ function findNearestEnemy(selfId = null) {
         output_log(0, '[ATTACK-DBG] nearbyBeings is not a Map.');
         return null;
     }
-
     const cx = Number(currentLocation?.x ?? 0);
     const cy = Number(currentLocation?.y ?? 0);
-
     let best = null;
     let bestDist = Infinity;
-
     for (const [, entity] of nearbyBeings) {
         if (!isEnemyCandidate(entity, selfId)) {
             output_log(
@@ -1334,7 +1365,6 @@ function findNearestEnemy(selfId = null) {
             best = { entity, dist };
         }
     }
-
     return best;
 }
 
@@ -1343,22 +1373,18 @@ function moveTowardEntity(socket, entity, range = ATTACK_RANGE) {
     if (!socket || !entity || !Number.isInteger(entity.x) || !Number.isInteger(entity.y)) {
         return;
     }
-
     const pos = getEffectivePlayerPos();
     const dx = entity.x - pos.x;
     const dy = entity.y - pos.y;
     const dist = Math.max(Math.abs(dx), Math.abs(dy));
-
     if (dist <= range) {
         return;
     }
-
     // Casilla adyacente más cercana dentro del alcance
     const stepX = dx === 0 ? 0 : Math.sign(dx);
     const stepY = dy === 0 ? 0 : Math.sign(dy);
     const goalX = entity.x - stepX * Math.min(range, Math.abs(dx));
     const goalY = entity.y - stepY * Math.min(range, Math.abs(dy));
-
     // Si ya hay un movimiento en curso hacia ese mismo destino y aún no ha terminado, no reenviar 0x0085
     if (
         activeMoveGoal &&
@@ -1369,7 +1395,6 @@ function moveTowardEntity(socket, entity, range = ATTACK_RANGE) {
     ) {
         return;
     }
-
     activeMoveGoal = { x: goalX, y: goalY };
     sendMoveTo(socket, goalX, goalY);
 }
@@ -1379,7 +1404,6 @@ function tryAttackIfInRange(socket, entity) {
     const cy = Number(currentLocation?.y ?? 0);
     const dist = Math.max(Math.abs(entity.x - cx), Math.abs(entity.y - cy));
     const label = entity.name ? `${entity.name} (${entity.id})` : `ID ${entity.id}`;
-
     if (dist <= ATTACK_RANGE) {
         if (sendAttackPacket(socket, entity.id, 0)) {
             output_log(0, `[ATTACK] Attacking ${label} at (${entity.x}, ${entity.y}) [dist=${dist}].`);
@@ -1387,13 +1411,11 @@ function tryAttackIfInRange(socket, entity) {
         }
         output_log(0, '[ATTACK] Map socket is not writable.');
     }
-
     return false;
 }
 
 function onPlayerPositionUpdated() {
     if (!pendingAttack) return;
-
     const entity =
         typeof nearbyBeings !== 'undefined' && nearbyBeings instanceof Map
             ? nearbyBeings.get(pendingAttack.targetId)
@@ -1402,7 +1424,6 @@ function onPlayerPositionUpdated() {
     if (!entity || !Number.isInteger(entity.x) || !Number.isInteger(entity.y)) {
         return;
     }
-
     if (!tryAttackIfInRange(pendingAttack.socket, entity)) {
         moveTowardEntity(pendingAttack.socket, entity, ATTACK_RANGE);
     }
@@ -1577,7 +1598,6 @@ function extractBeingCoords(pkt, msgId) {
 
 function extractBeingJob(pkt, msgId) {
     if (!pkt || pkt.length < 16) return null;
-
     if (
         msgId === 0x0078 ||
         msgId === 0x007b ||
