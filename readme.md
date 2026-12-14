@@ -67,6 +67,8 @@ There are many things to do yet. Some of them would be:
 
 * Review messages and log levels
 
+* Add a more comprehensive list of emotes / emoji
+
 * etc.
 
 #### A word of warning

@@ -172,7 +172,7 @@ let currentLocation = {
 let pendingAttack = null;   // Attack status variables
 let activeWalk = null;
 let activeMoveGoal = null;  // No es lo mismo que activeWalk? echar un ojo,
-                            // Puede que el problema con attack esté en eso
+// Puede que el problema con attack esté en eso
 
 // ============================================================================
 // PASO 1: LOGIN SERVER (0x0064 -> 0x0063 / 0x0069)
@@ -631,6 +631,11 @@ function connectToMapServer(host, port, sessionData) {
                     output_log(0, `[3/3 Map] Changed to (0x0091) -> ${newMap} (${newX}, ${newY}), enviado 0x007d`);
                 }
 
+                // Receive emotes
+                if (msgId === 0x00c0) {
+                    onBeingEmotion(pkt);
+                }
+
                 mapBuffer = mapBuffer.subarray(fixedLen);
                 continue;
             }
@@ -702,6 +707,46 @@ function connectToMapServer(host, port, sessionData) {
 // ============================================================================
 // PARSERS, CHAT & Buillders (TmwAthena)
 // ============================================================================
+
+function onBeingEmotion(pkt) {
+
+    const knownEmojis = {
+        1: "🤢",
+        2: "😐",
+        3: "😀",
+        4: "😢",
+        5: "😈",
+        6: "😉",
+        7: "😇",
+        8: "😳",
+        9: "😝",
+        11: "😡",
+        12: "😠",
+        0x6d : "😱",
+        0x7a : "😝",
+    }
+
+    if (!Buffer.isBuffer(pkt) || pkt.length < 7) return;
+
+    const beingId = pkt.readUInt32LE(2);
+    const val = pkt.readUInt8(6);
+
+    if (val >= 192) return; // These are states, just ignore them
+
+    const entity =
+        typeof nearbyBeings !== 'undefined' && nearbyBeings instanceof Map
+            ? nearbyBeings.get(beingId)
+            : null;
+    const label = entity?.name ? `${entity.name} (${beingId})` : `ID ${beingId}`;
+
+    const binStr = val.toString(2).padStart(8, '0');
+
+    const emojiCode = knownEmojis[val]? knownEmojis[val] : "";
+    output_log(0, `[EMOTE IN] ${label} -> ${emojiCode} (0x${val.toString(16)}, 0b${binStr})`);
+}
+
+
+
 function parseTmwChatPacket(pkt) {
     const senderId = pkt.length >= 8 ? pkt.readUInt32LE(4) : 0;
     const rawPayload = pkt.length > 8 ? pkt.subarray(8) : Buffer.alloc(0);
@@ -1184,7 +1229,7 @@ function printNearbyBeings() {
 function printWhere() {
     const mapLabel = currentLocation.mapName || '(desconocido)';
     const posLabel = formatCoords(currentLocation.x, currentLocation.y);
-    output_log(0, `[WHERE] Map: ${mapLabel} | Posición: ${posLabel}`);
+    output_log(0, `[WHERE] Map: ${mapLabel} | Position: ${posLabel}`);
 }
 
 function fetchOnlinePlayers(url = 'https://server.themanaworld.org/online.txt') {
@@ -1237,14 +1282,14 @@ function parseEntityName(rawName) {
 function cmdEmote(rawParam, mapSocket) {
     // Incomplete list
     const EMOTE_PARAMS = {
-        sick : 1,
+        sick: 1,
         surprised: 2,
         smile: 3,
-        sad:4,
+        sad: 4,
         evil: 5,
-        wink:6,
-        angel:7,
-        saint:7,
+        wink: 6,
+        angel: 7,
+        saint: 7,
         innocent: 7,
         blush: 8,
         playful: 9,
@@ -1252,24 +1297,24 @@ function cmdEmote(rawParam, mapSocket) {
         //worried:10, 
         angry: 11,
         pissed: 11,
-        upset:12,
+        upset: 12,
         // 100+ are more emotes 
-        meow:101,
-        rage:102,
-        blushlove:104,
-        worried:108,
-        scared:109,
-        dead:110,
-        deceased:110,
+        meow: 101,
+        rage: 102,
+        blushlove: 104,
+        worried: 108,
+        scared: 109,
+        dead: 110,
+        deceased: 110,
         // 7 and 6 bits plus are states?
         // 192+
-        blankstate: 192 ,
-        dollar : 193,
-        zeta : 194,
-        zetadollar : 195,
+        blankstate: 192,
+        dollar: 193,
+        zeta: 194,
+        zetadollar: 195,
         i: 196,
         idollar: 197,
-        zetai :198,
+        zetai: 198,
         zetaidollar: 199,
     };
 
