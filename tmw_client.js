@@ -171,9 +171,8 @@ let currentLocation = {
 };
 let pendingAttack = null;   // Attack status variables
 let activeWalk = null;
-let activeMoveGoal = null;  // No usamos, eliminar
-
-
+let activeMoveGoal = null;  // No es lo mismo que activeWalk? echar un ojo,
+                            // Puede que el problema con attack esté en eso
 
 // ============================================================================
 // PASO 1: LOGIN SERVER (0x0064 -> 0x0063 / 0x0069)
@@ -979,23 +978,32 @@ function startChatInput() {
             return;
         }
 
+        if (line === '/emote' || line.startsWith('/emote ')) {
+            cmdEmote(line.slice('/emote'.length), mapClient);
+            return;
+        }
+
         if (text === '/online') {
             fetchOnlinePlayers();
             return;
         }
 
         if (text === '/help') {
-            console.log(`* /w [playername] [message] - Send a private message to a specific player.
-* /who - Displays a list of entities near you.
-* /online - Lists all connected players.
-* /where - Prints player's current position,
+            console.log(`
+* /w [playername] [message] - Send a private message to a specific player.
+* /emote [emotename| 1 byte number] - Display an emote. 
+* /who - List the entities near you.
+* /online - List all connected players.
+* /where - Show your current position.
 * /sit - Sit down.
-* /stand - Stand up
-* /moveto [x] [y] - Moves to the desired coordinates in the map
-* /quit or /exit - Exits the game.
-* /map - Draw a simple map with entities near the player
-* /help - Show this list of commands
-To "speak", just enter some text.`);
+* /stand - Stand up.
+* /face [left|up|right|down] - face direction.
+* /moveto [x] [y] - Move to the given coordinates on the map.
+* /map - Draw a simple map showing the entities near you.
+* /help - Show this list of commands.
+* /quit or /exit - Exit the game.
+To "speak", just enter some text.
+`);
             return;
         }
 
@@ -1225,7 +1233,73 @@ function parseEntityName(rawName) {
 // Movement commands and attacks
 // --------------------------------------------------------------------------------
 
-// Ajusta qué clave corresponde a 1, 2, 4 y 8 según el orden en que probaste las direcciones
+
+function cmdEmote(rawParam, mapSocket) {
+    // Incomplete list
+    const EMOTE_PARAMS = {
+        sick : 1,
+        surprised: 2,
+        smile: 3,
+        sad:4,
+        evil: 5,
+        wink:6,
+        angel:7,
+        saint:7,
+        innocent: 7,
+        blush: 8,
+        playful: 9,
+        cheeky: 9,
+        //worried:10, 
+        angry: 11,
+        pissed: 11,
+        upset:12,
+        // 100+ are more emotes 
+        meow:101,
+        rage:102,
+        blushlove:104,
+        worried:108,
+        scared:109,
+        dead:110,
+        deceased:110,
+        // 7 and 6 bits plus are states?
+        // 192+
+        blankstate: 192 ,
+        dollar : 193,
+        zeta : 194,
+        zetadollar : 195,
+        i: 196,
+        idollar: 197,
+        zetai :198,
+        zetaidollar: 199,
+    };
+
+    if (!mapSocket || mapSocket.destroyed || !mapSocket.writable) {
+        output_log(1, '[EMOTE] Map socket not available.');
+        return false;
+    }
+
+    const key = String(rawParam || '').trim().toLowerCase();
+    const rawVal = Object.prototype.hasOwnProperty.call(EMOTE_PARAMS, key)
+        ? EMOTE_PARAMS[key] || key
+        : key;
+
+    const id = /^0x[0-9a-f]+$/i.test(String(rawVal))
+        ? parseInt(String(rawVal), 16)
+        : Number(rawVal);
+
+    if (!Number.isInteger(id) || id < 0 || id > 255) {
+        output_log(0, '[EMOTE] Usage: /emote <param>');
+        return false;
+    }
+
+    const pkt = Buffer.alloc(3);
+    pkt.writeUInt16LE(0x00bf, 0);
+    pkt.writeUInt8(id, 2);
+
+    mapSocket.write(pkt);
+    output_log(2, `[EMOTE] Sent 0x00bf id=${id} [${pkt.toString('hex')}]`);
+    return true;
+}
 
 
 function sendChangeDirection(socket, dirCode) {

@@ -30,6 +30,7 @@ Other parameters will modify the behavior of the script, like log level or mute.
 Just type some text to start chatting. Everyone nearby should be able to hear you. Commands let you perform actions or look around:
 
 * /w [playername] [message] - Send a private message to a specific player.
+* /emote [emotename| 1 byte number] - Display an emote. 
 * /who - List the entities near you.
 * /online - List all connected players.
 * /where - Show your current position.
