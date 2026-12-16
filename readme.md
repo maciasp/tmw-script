@@ -69,6 +69,10 @@ There are many things to do yet. Some of them would be:
 
 * Add a more comprehensive list of emotes / emoji
 
+* Dialogs with npcs
+
+* Pick up objects
+
 * etc.
 
 #### A word of warning

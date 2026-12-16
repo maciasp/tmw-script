@@ -33,15 +33,15 @@ const VERBOSE = LOG_LEVEL.NORMAL;
 const MUTE = false;
 const USE_COLORS = true;
 const COLORS = {
-    reset : '\x1b[0m',
-    dim : '\x1b[2m',
-    bold : '\x1b[1m',
-    red : '\x1b[31m',
-    green : '\x1b[32m',
-    yellow : '\x1b[33m',
-    blue : '\x1b[34m',
-    magenta : '\x1b[35m',
-    cyan : '\x1b[36m',
+    reset: '\x1b[0m',
+    dim: '\x1b[2m',
+    bold: '\x1b[1m',
+    red: '\x1b[31m',
+    green: '\x1b[32m',
+    yellow: '\x1b[33m',
+    blue: '\x1b[34m',
+    magenta: '\x1b[35m',
+    cyan: '\x1b[36m',
 };
 
 
@@ -797,7 +797,7 @@ function handleParsedChat(chat) {
     } else if (chat.sender === 'Server') {
         output_log(0, `[SERVER MSG] ${formatTimeNow()} ${chat.message}`);
     } else {
-        output_log(0, `[CHAT/SYS ${formatTimeNow} id=${chat.senderId}] ${chat.raw}`);
+        output_log(0, `[CHAT/SYS ${formatTimeNow()} id=${chat.senderId}] ${chat.raw}`);
     }
 }
 
@@ -1241,8 +1241,9 @@ function printNearbyBeings() {
 }
 
 function printWhere() {
+    const pos = getEffectivePlayerPos();
     const mapLabel = currentLocation.mapName || '(desconocido)';
-    const posLabel = formatCoords(currentLocation.x, currentLocation.y);
+    const posLabel = formatCoords(pos.x, pos.y);
     output_log(0, `[WHERE] Map: ${mapLabel} | Position: ${posLabel}`);
 }
 
@@ -1603,6 +1604,8 @@ function handlePlayerMove(pkt) {
         settled: false
     };
 
+    output_log(0, `[WALK OK] 0x0087 (${from.x}, ${from.y}) -> (${to.x}, ${to.y})`);
+
     if (typeof notifyMoveAck === 'function') {
         notifyMoveAck(from.x, from.y, to.x, to.y);
     }
@@ -1800,7 +1803,7 @@ function formatCoords(x, y) {
     return '(desconocidas)';
 }
 
-function highlightBrackets (line){
+function highlightBrackets(line) {
     return line.replace(/\[[^\]]+\]/g, match => `${COLORS.yellow}${match}${COLORS.reset}`);
 }
 
