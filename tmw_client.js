@@ -369,7 +369,28 @@ function connectToMapServer(host, port, sessionData) {
     let lastServerTick = 0;
     let keepAliveTimer = null;
 
-    function trackBeing(beingId, packetType, coords = null, jobId = null) {
+    // SOGTULAKK
+    function extractBeingMeta(pkt, msgId) {
+        if (!pkt || pkt.length < 53) return null;
+
+        if (msgId === 0x1d8 || msgId === 0x1d9 || msgId === 0x01da) {
+            const gender = pkt.readUInt8(45);
+            const level = pkt.readUInt8(52);
+            return {
+                gender,
+                level: level > 0 ? level : null,
+            };
+        }
+
+        if (msgId === 0x0078 || msgId === 0x007b || msgId === 0x007c) {
+            const gender = pkt.readUInt8(45);
+            return { gender };
+        }
+
+        return null;
+    }
+
+    function trackBeing(beingId, packetType, coords = null, jobId = null, meta = null) {
         const myId = getSelfEntityId(null);
         if (!beingId || (typeof myId === 'number' && beingId === myId)) return;
 
@@ -410,6 +431,15 @@ function connectToMapServer(host, port, sessionData) {
         if (coords && Number.isInteger(coords.x) && Number.isInteger(coords.y)) {
             current.x = coords.x;
             current.y = coords.y;
+        }
+
+        if (meta && typeof meta === 'object') {
+            if (typeof meta.gender === 'number') {
+                current.gender = meta.gender;
+            }
+            if (typeof meta.level === 'number') {
+                current.level = meta.level;
+            }
         }
 
         nearbyBeings.set(beingId, current);
@@ -526,8 +556,8 @@ function connectToMapServer(host, port, sessionData) {
                     const beingId = pkt.readUInt32LE(2);
                     const coords = extractBeingCoords(pkt, msgId);
                     const jobId = extractBeingJob(pkt, msgId);
-
-                    trackBeing(beingId, msgId, coords, jobId);
+                    const meta = extractBeingMeta(pkt, msgId);
+                    trackBeing(beingId, msgId, coords, jobId, meta);
                 }
 
 
@@ -622,6 +652,7 @@ function connectToMapServer(host, port, sessionData) {
 
 
                 if (msgId === 0x0091) {
+
                     const newMap = pkt.subarray(2, 18).toString('latin1').replace(/\0+$/, '');
                     const newX = pkt.readUInt16LE(18);
                     const newY = pkt.readUInt16LE(20);
@@ -1225,6 +1256,12 @@ function getEntityType(entity) {
     return 'unknown';
 }
 
+function formatGender(gender) {
+    if (gender === 1) return 'M';
+    if (gender === 0) return 'F';
+    return '?';
+}
+
 function printNearbyBeings() {
     if (nearbyBeings.size === 0) {
         output_log(0, '[NEARBY] No entities found near.');
@@ -1232,12 +1269,20 @@ function printNearbyBeings() {
     }
 
     output_log(0, `[NEARBY] Found entities (${nearbyBeings.size}):`);
-    for (const b of nearbyBeings.values()) {
+    const sortedBeings = [...nearbyBeings.values()].sort((a,b)=>a.jobId > b.jobId? -1 : 1);
+    sortedBeings.forEach(b=>{
         const label = b.name ? b.name : '(nombre pendiente)';
         const type = getEntityType(b);
+        const levelLabel = Number.isInteger(b.level) ? `Lv.${b.level}` : 'Lv.?';
+        const genderLabel = `Gen:${formatGender(b.gender)}`;
         const posLabel = formatCoords(b.x, b.y);
-        output_log(0, `  - ${label} [${type}] [id=${b.id}] @ ${posLabel}`);
-    }
+        if (type === 'player') {
+            output_log(0, `  - ${label} [${type}] [${levelLabel}] [${genderLabel}] [id=${b.id}] @ ${posLabel}`);
+        } else {
+            output_log(0, `  - ${label} [${type}] [id=${b.id}] @ ${posLabel}`);
+        }
+    })
+    
 }
 
 function printWhere() {
