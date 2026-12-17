@@ -61,7 +61,7 @@ There are many things to do yet. Some of them would be:
   (i.e. : const LOG_ACTIONS = true;)
 * Input credentials in command line,
 
-* Notify when you die and respawn...
+* Notify when you die and manage respawn...
 
 * Fix the buggy move-attack option
 

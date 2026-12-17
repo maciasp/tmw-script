@@ -183,7 +183,6 @@ let currentLocation = {
     updatedAt: null,
 };
 let pendingAttack = null;   // Attack status variables
-let activeWalk = null;
 let activeMoveGoal = null;  // No es lo mismo que activeWalk? echar un ojo,
 // Puede que el problema con attack esté en eso
 
@@ -369,26 +368,47 @@ function connectToMapServer(host, port, sessionData) {
     let lastServerTick = 0;
     let keepAliveTimer = null;
 
-    // SOGTULAKK
-    function extractBeingMeta(pkt, msgId) {
-        if (!pkt || pkt.length < 53) return null;
+function extractBeingMeta(pkt, msgId) {
+    if (!pkt) return null;
 
-        if (msgId === 0x1d8 || msgId === 0x1d9 || msgId === 0x01da) {
-            const gender = pkt.readUInt8(45);
-            const level = pkt.readUInt8(52);
-            return {
-                gender,
-                level: level > 0 ? level : null,
-            };
-        }
-
-        if (msgId === 0x0078 || msgId === 0x007b || msgId === 0x007c) {
-            const gender = pkt.readUInt8(45);
-            return { gender };
-        }
-
-        return null;
+    // 0x01d8: SMSG_PLAYER_UPDATE_1 (54 bytes) -> gender @ 45, level @ 52
+    if (msgId === 0x01d8 && pkt.length >= 53) {
+        const gender = pkt.readUInt8(45);
+        const level = pkt.readUInt8(52);
+        return {
+            gender,
+            level: level > 0 ? level : null,
+        };
     }
+
+    // 0x01d9: SMSG_PLAYER_UPDATE_2 (53 bytes) -> gender @ 45, level @ 51
+    if (msgId === 0x01d9 && pkt.length >= 52) {
+        const gender = pkt.readUInt8(45);
+        const level = pkt.readUInt8(51);
+        return {
+            gender,
+            level: level > 0 ? level : null,
+        };
+    }
+
+    // 0x01da: SMSG_PLAYER_MOVE (60 bytes) -> gender @ 45, level @ 58
+    if (msgId === 0x01da && pkt.length >= 59) {
+        const gender = pkt.readUInt8(45);
+        const level = pkt.readUInt8(58);
+        return {
+            gender,
+            level: level > 0 ? level : null,
+        };
+    }
+
+    // 0x0078 / 0x007b / 0x007c: entidades generales -> gender @ 45
+    if ((msgId === 0x0078 || msgId === 0x007b || msgId === 0x007c) && pkt.length >= 46) {
+        const gender = pkt.readUInt8(45);
+        return { gender };
+    }
+
+    return null;
+}
 
     function trackBeing(beingId, packetType, coords = null, jobId = null, meta = null) {
         const myId = getSelfEntityId(null);
@@ -1565,15 +1585,6 @@ function moveTowardEntity(socket, entity, range = ATTACK_RANGE) {
     const goalX = entity.x - stepX * Math.min(range, Math.abs(dx));
     const goalY = entity.y - stepY * Math.min(range, Math.abs(dy));
     // Si ya hay un movimiento en curso hacia ese mismo destino y aún no ha terminado, no reenviar 0x0085
-    if (
-        activeMoveGoal &&
-        activeMoveGoal.x === goalX &&
-        activeMoveGoal.y === goalY &&
-        activeWalk &&
-        !activeWalk.settled
-    ) {
-        return;
-    }
     activeMoveGoal = { x: goalX, y: goalY };
     sendMoveTo(socket, goalX, goalY);
 }
@@ -1639,16 +1650,6 @@ function handlePlayerMove(pkt) {
     currentLocation.y = from.y;
     currentLocation.updatedAt = now;
 
-    activeWalk = {
-        from: { x: from.x, y: from.y },
-        to: { x: to.x, y: to.y },
-        startTick: tick,
-        startedAt: now,
-        stepMs,
-        durationMs,
-        settled: false
-    };
-
     output_log(0, `[WALK OK] 0x0087 (${from.x}, ${from.y}) -> (${to.x}, ${to.y})`);
 
     if (typeof notifyMoveAck === 'function') {
@@ -1675,28 +1676,7 @@ function handlePlayerMove(pkt) {
 }
 
 function getEffectivePlayerPos(now = Date.now()) {
-    if (!activeWalk) {
-        return { x: currentLocation.x, y: currentLocation.y };
-    }
-
-    if (activeWalk.settled || activeWalk.durationMs <= 0) {
-        currentLocation.x = activeWalk.to.x;
-        currentLocation.y = activeWalk.to.y;
-        activeWalk.settled = true;
-        return { x: currentLocation.x, y: currentLocation.y };
-    }
-
-    const progress = Math.min(1, Math.max(0, (now - activeWalk.startedAt) / activeWalk.durationMs));
-    const x = Math.round(activeWalk.from.x + (activeWalk.to.x - activeWalk.from.x) * progress);
-    const y = Math.round(activeWalk.from.y + (activeWalk.to.y - activeWalk.from.y) * progress);
-
-    if (progress >= 1) {
-        currentLocation.x = activeWalk.to.x;
-        currentLocation.y = activeWalk.to.y;
-        activeWalk.settled = true;
-    }
-
-    return { x, y };
+return { x: currentLocation.x, y: currentLocation.y };
 }
 
 
